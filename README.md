@@ -1,80 +1,60 @@
-# Voices 🎙️
+﻿# Voices
 
-**Voices** is a powerful, flexible local AI assistant running entirely on your machine via Ollama. It features a web interface and offers dynamic personas, autonomous file-editing agents, vision capabilities, web searching, and context-aware responses based on your local project directories.
+Voices is a local web app for chat and coding tasks. It uses Ollama on your computer by default. You can also select Gemini for model responses.
 
-## ✨ Features
+Voices runs project tools and stores tasks on your computer. When you select Gemini, it sends your prompt, recent history for that project and provider, the selected voice, any enabled project context, and tool results used by that task to Google.
 
-- **100% Local AI:** Powered by Ollama, ensuring your data and code never leave your machine.
-- **Autonomous Agent Mode (`/agent`):** Give the AI a task, and it will autonomously read, write, and edit files in your project directories using native tool calling.
-- **Dynamic Personas (`/voice`):** Switch between different AI personalities and system prompts on the fly.
-- **Vision Integration:** Upload images to the chat and use multimodal models (like `minicpm-v`) to analyze and describe them.
-- **Web Search (`/search`):** Uses a browser-automation agent (`browser-use`) to autonomously search the web and return up-to-date answers.
-- **Project Context Awareness:** Link your local development folders so the AI can automatically read relevant files to answer your questions.
-- **Persistent Memory:** Remembers conversations and context across sessions.
-- **Instant Model Switching:** Seamlessly switch between local models like Llama 3.1, Qwen, or DeepSeek.
+## Set up
 
-## 🚀 Prerequisites
+Use Python 3.12, Git, and Ollama. Start Ollama, then pull a chat model.
 
-Before you start, ensure you have the following installed:
-1. **Python 3.x**
-2. **[Ollama](https://ollama.com/)** installed and running on your system.
-3. Download the necessary Ollama models. By default, the app uses `llama3.1:8b` as the main model and expects `minicpm-v` for vision tasks.
-   ```bash
-   ollama pull llama3.1:8b
-   ollama pull minicpm-v
-   ```
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+ollama pull llama3.1:8b
+ollama pull nomic-embed-text
+.\.venv\Scripts\python.exe server.py
+```
 
-## 🛠️ Installation
+Open http://127.0.0.1:5500. If the Windows Python launcher is unavailable, use the full path to Python 3.12 instead of the first command.
 
-1. Clone this repository:
-   ```bash
-   git clone <your-repo-url>
-   cd voices
-   ```
+Use a model that supports tools for project work. The embedding model is required for project search. Install `minicpm-v` with Ollama if you want to send images. Image analysis uses Ollama.
 
-2. Install the required Python dependencies:
-   ```bash
-   pip install flask flask-cors ollama langchain-ollama browser-use
-   ```
+To enable Gemini, add the settings in `.env.example` to your local `.env`. Use a Gemini API key and a list of Gemini model IDs available to your API project. Restart Voices. Keep the key out of Git.
 
-3. Start the application server:
-   ```bash
-   python server.py
-   ```
+## Add a project
 
-4. Open your web browser and navigate to:
-   ```
-   http://localhost:5500
-   ```
+Add an entry in `goals.json` with the folder path and an optional profile under `knowledge`. For example:
 
-## 💬 Usage & Commands
-
-The chat interface supports standard conversation, as well as several powerful slash (`/`) commands:
-
-- `/agent [instruction]`: Triggers the autonomous coding agent. It will read files, append code, and replace lines in your configured project folders to accomplish the task.
-- `/search [query]`: Deploys a browser agent to search the web for your query and summarize the results.
-- `/voice [name]`: Switch the AI's persona (e.g., `/voice friend`). Type `/voice` alone to see all available personas.
-- `/model [alias]`: Switch the active Ollama model (e.g., `/model qwen`, `/model deepseek`, `/model llama`).
-- `/projects`: Lists all configured project directories that the AI currently has access to.
-- `/context clear`: Clears the conversation memory context for the current day.
-- `/stop`: Unloads the currently active model from your GPU/RAM.
-
-## ⚙️ Customization
-
-### Adding Projects
-To let the AI access and edit your local codebases, add your project folders to `projects.json`. 
-Format:
 ```json
 {
   "my_project": {
-    "pc": "C:/Path/To/Your/Project"
+    "keywords": ["my project"],
+    "folders": ["C:/Code/my-project"],
+    "profile": ""
   }
 }
 ```
-Once added, simply mention the project name in your prompt or use the `/agent` command, and the AI will know where to look.
 
-### Adding Voices (Personas)
-You can create custom AI personas by adding Markdown files to the `profiles/` directory.
-1. Name the file starting with `p_`, for example: `p_developer.md`.
-2. Write the system prompt/instructions inside the Markdown file.
-3. Switch to it in chat using `/voice developer`.
+Click **Refresh options** in Voices to see the folder. Use **General chat** for a conversation without project tools. Add a Markdown file named `p_<voice>.md` under `profiles` to add an option to the **Voice** menu.
+
+## Run a task
+
+1. Select a project, provider, and model. Choose **Read only** for project inspection. Choose **Edit files** to modify files and request approval for commands or deletions.
+2. Enter a request. Open the task activity to see tool calls, command output, and file diffs.
+3. Review requests to delete a file or run a shell command. **Approve once** authorizes the specific action. Shell commands run with your account permissions and start in the selected project. On Windows, Voices uses a Job Object to stop the command and its children.
+4. Use **Stop** to cancel and **Continue** to resume a cancelled or interrupted task. If Voices cannot tell whether a previous tool ran, the task records that uncertainty and asks the model to inspect the current state.
+5. Use **Undo file changes** on a finished task to restore files recorded by its file tools. Voices checks each file for later changes before restoring any file. Changes made by shell commands and file edits recorded before this feature require manual review.
+
+The sidebar groups saved tasks by conversation. Opening Voices again lets you reopen those tasks. **New chat** starts a separate conversation. The local task database is `memory/tasks.sqlite3`. The project index is under `memory/chroma`.
+
+You can change task limits with `VOICES_MAX_SECONDS`, `VOICES_MAX_ROUNDS`, `VOICES_MAX_OUTPUT_TOKENS`, `VOICES_MAX_TOOL_CHARS`, and `VOICES_MAX_CONTEXT_CHARS` in `.env`. Time spent waiting for approval does not count toward the execution limit. Continue after cancellation or interruption starts a fresh timer. Voices drops older chat exchanges first when it reaches the context budget and keeps the current tool conversation intact.
+
+## Check changes
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v test_voices
+node --check templates/scripts.js
+```
+
+The automated tests use mocked model responses and do not consume Gemini credits.

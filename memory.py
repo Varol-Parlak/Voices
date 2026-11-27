@@ -5,6 +5,7 @@ from typing import List
 
 import chromadb
 import ollama
+from providers import OLLAMA_URL
 
 CHROMA_DIR     = Path(__file__).parent / "memory" / "chroma"
 COLLECTION     = "conversations"
@@ -16,10 +17,8 @@ class OllamaEmbeddings:
         return "ollama-nomic-embed-text"
 
     def __call__(self, input: List[str]) -> List[List[float]]:
-        return [
-            ollama.embeddings(model="nomic-embed-text", prompt=text)["embedding"]
-            for text in input
-        ]
+        client = ollama.Client(host=OLLAMA_URL, timeout=20)
+        return client.embed(model="nomic-embed-text", input=input).embeddings
 
     def embed_query(self, input: List[str]) -> List[List[float]]:
         return self.__call__(input)

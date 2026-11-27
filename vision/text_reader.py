@@ -1,11 +1,12 @@
 import ollama
 import base64
+from providers import OLLAMA_URL
 
 def read_text(image, prompt):
     with open(image, 'rb') as f:
         img_b64 = base64.b64encode(f.read()).decode()
 
-    stream = ollama.chat(
+    stream = ollama.Client(host=OLLAMA_URL, timeout=90).chat(
         model='minicpm-v',
         messages=[{
             'role': 'user',
@@ -20,7 +21,8 @@ def read_text(image, prompt):
         stream=True
     )
 
-    for chunk in stream:
-        content = chunk['message'].get('content', '')
-        if content:
-            yield content
+    with stream:
+        for chunk in stream:
+            content = chunk['message'].get('content', '')
+            if content:
+                yield content

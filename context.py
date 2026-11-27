@@ -1,17 +1,20 @@
 import json
+import os
 import chromadb
 import ast
-import time
 import threading
+import tempfile
+import subprocess
 from pathlib import Path
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 from memory import OllamaEmbeddings, CHROMA_DIR
+from task_tools import resolve_path
 
 BASE_DIR            = Path(__file__).parent
 GOALS_FILE          = BASE_DIR / "goals.json"
 PROJECTS_FILE       = BASE_DIR / "projects.json"   # Legacy fallback
-INDEX_CACHE_FILE    = BASE_DIR / "projects_cache.json"
+INDEX_CACHE_FILE    = CHROMA_DIR.parent / "project_index_v3.json"
 CHUNK_SIZE          = 20   
 TOP_K_CHUNKS        = 4    
 INDEXED_EXTENSIONS  = {".py", ".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".html", ".css", ".js"}
@@ -24,7 +27,7 @@ def _get_project_col():
     if _project_col is None:
         client = chromadb.PersistentClient(path=str(CHROMA_DIR))
         _project_col = client.get_or_create_collection(
-            name="projects_context",
+            name="projects_context_v2",
             embedding_function=OllamaEmbeddings(),
         )
     return _project_col
@@ -83,8 +86,8 @@ def get_goal_profile(goal_id: str, goals: dict) -> str:
     if not profile_path:
         return ""
     
-    full_path = BASE_DIR / profile_path
-    if full_path.exists():
+    full_path = (BASE_DIR / profile_path).resolve()
+    if full_path.is_relative_to(BASE_DIR / "knowledge") and full_path.is_file():
         return full_path.read_text(encoding="utf-8").strip()
     return ""
 
@@ -234,45 +237,12 @@ def chunk_non_python_file(filepath: Path) -> list[tuple[str, int, int]]:
     return chunks
 
 
-def update_cache(str_path: str, mtime: float):
-    cache = {}
-    if INDEX_CACHE_FILE.exists():
-        try:
-            cache = json.loads(INDEX_CACHE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    cache[str_path] = mtime
-    try:
-        INDEX_CACHE_FILE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-
-def remove_from_cache(str_path: str):
-    cache = {}
-    if INDEX_CACHE_FILE.exists():
-        try:
-            cache = json.loads(INDEX_CACHE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    if str_path in cache:
-        del cache[str_path]
-        try:
-            INDEX_CACHE_FILE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-
-
 def index_single_file(filepath: Path, folder: str, goal_id: str):
-    col = _get_project_col()
-    str_path = str(filepath.resolve())
-    
     try:
-        col.delete(where={"file": str_path})
-    except Exception:
-        pass
-        
-    try:
+        root = Path(folder).resolve()
+        relative = filepath.relative_to(root)
+        col = _get_project_col()
+        str_path = str(filepath.resolve())
         if not filepath.exists() or not filepath.is_file():
             return
             
@@ -290,159 +260,177 @@ def index_single_file(filepath: Path, folder: str, goal_id: str):
         ids = []
         
         for idx, (chunk_text, start_line, end_line) in enumerate(chunks):
-            label = f"# [{filepath.name} lines {start_line}-{end_line}]"
+            label = f"# [{relative.as_posix()} lines {start_line}-{end_line}]"
             docs.append(f"{label}\n{chunk_text}")
             meta = {"file": str_path, "folder": str(Path(folder).resolve())}
             if goal_id:
                 meta["goal"] = goal_id
             metadatas.append(meta)
-            ids.append(f"{str_path}_{idx}")
+            ids.append(f"{root}:{str_path}:{idx}")
             
+        where = {"$and": [{"file": str_path}, {"folder": str(root)}]}
+        previous = set(col.get(where=where, include=[])["ids"])
         if docs:
-            col.add(documents=docs, metadatas=metadatas, ids=ids)
+            col.upsert(documents=docs, metadatas=metadatas, ids=ids)
+        stale = previous.difference(ids)
+        if stale:
+            col.delete(ids=list(stale))
             
-        update_cache(str_path, filepath.stat().st_mtime)
-    except Exception as e:
-        print(f"[Watcher] Error indexing {filepath.name}: {e}")
+        return True
+    except Exception:
+        print(f"[Watcher] Could not index {filepath.name}. Check the local embedding model.")
+        return False
 
 
-def delete_single_file(filepath: Path):
-    col = _get_project_col()
-    str_path = str(filepath.resolve())
+def indexable(root, path, check_ignore=True):
     try:
-        col.delete(where={"file": str_path})
-        remove_from_cache(str_path)
-    except Exception as e:
-        print(f"[Watcher] Error deleting {filepath.name}: {e}")
+        relative = path.relative_to(root)
+        if resolve_path(root, str(relative)) != path:
+            return False
+        if path.suffix.lower() not in INDEXED_EXTENSIONS or not path.is_file():
+            return False
+        if path.stat().st_size > 5 * 1024 * 1024:
+            return False
+        return not check_ignore or relative.as_posix() not in ignored_paths(root, [relative.as_posix()])
+    except (OSError, ValueError):
+        return False
+
+
+def ignored_paths(root, paths):
+    if not paths:
+        return set()
+    git = subprocess.run(
+        ["git", "-C", str(root), "check-ignore", "-z", "--stdin"],
+        input=("\0".join(paths) + "\0").encode("utf-8"), stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=15, check=False,
+    )
+    if git.returncode == 128 and b"not a git repository" in git.stderr:
+        return set()
+    if git.returncode not in (0, 1):
+        raise ValueError("Git could not check project ignore rules.")
+    return set(git.stdout.decode("utf-8").split("\0"))
+
+
+def iter_project_files(root):
+    for folder, dirs, files in os.walk(root):
+        parent = Path(folder)
+        accepted = []
+        for name in dirs:
+            directory = parent / name
+            try:
+                if resolve_path(root, str(directory.relative_to(root))) == directory:
+                    accepted.append(name)
+            except (ValueError, OSError):
+                continue
+        dirs[:] = accepted
+        for name in files:
+            yield parent / name
+
+
+def configured_folders():
+    folders = {}
+    for goal, settings in load_goals().items():
+        for folder in settings.get("folders", []):
+            path = Path(folder).expanduser().resolve()
+            if path.is_dir():
+                folders[str(path)] = goal
+    return folders
+
+
+def sync_all_goals(folders=None):
+    folders = configured_folders() if folders is None else folders
+    try:
+        cache = json.loads(INDEX_CACHE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    current = {}
+    found = set()
+    col = _get_project_col()
+    for folder, goal in folders.items():
+        root = Path(folder)
+        files = {file.relative_to(root).as_posix(): file for file in iter_project_files(root)
+                 if indexable(root, file, check_ignore=False)}
+        ignored = ignored_paths(root, list(files))
+        for relative, file in files.items():
+            if relative in ignored:
+                continue
+            try:
+                stat = file.stat()
+            except FileNotFoundError:
+                continue
+            key = json.dumps([folder, str(file)])
+            revision = [stat.st_mtime_ns, stat.st_size, goal]
+            found.add((folder, str(file)))
+            if cache.get(key) == revision or index_single_file(file, folder, goal):
+                current[key] = revision
+
+    indexed = col.get(include=["metadatas"])
+    stale = [identifier for identifier, metadata in zip(indexed["ids"], indexed["metadatas"])
+             if (metadata["folder"], metadata["file"]) not in found]
+    if stale:
+        col.delete(ids=stale)
+
+    INDEX_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=INDEX_CACHE_FILE.parent,
+                                     delete=False) as temporary:
+        json.dump(current, temporary)
+    try:
+        os.replace(temporary.name, INDEX_CACHE_FILE)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
+    return len(current) == len(found)
 
 
 class ProjectFileHandler(FileSystemEventHandler):
-    def __init__(self, folder_path, goal_id=""):
+    def __init__(self, root, changed):
         super().__init__()
-        self.folder_path = folder_path
-        self.goal_id = goal_id
+        self.root = root
+        self.changed = changed
 
-    def on_modified(self, event):
-        if event.is_directory:
+    def on_any_event(self, event):
+        if event.event_type not in {"created", "modified", "deleted", "moved"}:
             return
-        filepath = Path(event.src_path)
-        if filepath.suffix in INDEXED_EXTENSIONS:
-            print(f"[Watcher] File modified: {filepath.name}")
-            index_single_file(filepath, self.folder_path, self.goal_id)
-
-    def on_created(self, event):
-        if event.is_directory:
+        if event.is_directory and event.event_type == "modified":
             return
-        filepath = Path(event.src_path)
-        if filepath.suffix in INDEXED_EXTENSIONS:
-            print(f"[Watcher] File created: {filepath.name}")
-            index_single_file(filepath, self.folder_path, self.goal_id)
-
-    def on_deleted(self, event):
-        if event.is_directory:
-            return
-        filepath = Path(event.src_path)
-        if filepath.suffix in INDEXED_EXTENSIONS:
-            print(f"[Watcher] File deleted: {filepath.name}")
-            delete_single_file(filepath)
-
-    def on_moved(self, event):
-        if event.is_directory:
-            return
-        src_path = Path(event.src_path)
-        dest_path = Path(event.dest_path)
-        if src_path.suffix in INDEXED_EXTENSIONS:
-            print(f"[Watcher] File moved from: {src_path.name} to {dest_path.name}")
-            delete_single_file(src_path)
-        if dest_path.suffix in INDEXED_EXTENSIONS:
-            index_single_file(dest_path, self.folder_path, self.goal_id)
-
-
-def sync_all_goals():
-    print("[Watcher] Syncing project files with database...")
-    goals_dict = load_goals()
-    
-    if INDEX_CACHE_FILE.exists():
-        try:
-            cache = json.loads(INDEX_CACHE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            cache = {}
-    else:
-        cache = {}
-        
-    for goal_id, goal_data in goals_dict.items():
-        folders = goal_data.get("folders", [])
-        for folder in folders:
-            p = Path(folder)
-            if not p.exists():
+        for value in (event.src_path, event.dest_path):
+            if not value:
                 continue
-                
-            for file in p.rglob("*"):
-                if file.is_file() and file.suffix in INDEXED_EXTENSIONS:
-                    try:
-                        mtime = file.stat().st_mtime
-                        str_path = str(file.resolve())
-                    except Exception:
-                        continue
-                        
-                    if cache.get(str_path) != mtime:
-                        print(f"[Watcher] Sync indexing: {file.name}")
-                        index_single_file(file, folder, goal_id)
-                        cache[str_path] = mtime
-                        
-    print("[Watcher] Project files sync complete.")
-
-
-def schedule_folders(observer):
-    goals_dict = load_goals()
-    scheduled = set()
-    for goal_id, goal_data in goals_dict.items():
-        folders = goal_data.get("folders", [])
-        for folder in folders:
-            folder_path = Path(folder)
-            if folder_path.exists() and folder_path.is_dir():
-                clean_path = str(folder_path.resolve())
-                if clean_path not in scheduled:
-                    print(f"[Watcher] Scheduling folder: {clean_path} for goal {goal_id}")
-                    observer.schedule(
-                        ProjectFileHandler(clean_path, goal_id),
-                        path=clean_path,
-                        recursive=True
-                    )
-                    scheduled.add(clean_path)
+            path = Path(value)
+            try:
+                relative = path.relative_to(self.root)
+                if resolve_path(self.root, str(relative)) != path:
+                    continue
+            except (OSError, ValueError):
+                continue
+            if event.is_directory or path.name == ".gitignore" or path.suffix.lower() in INDEXED_EXTENSIONS:
+                self.changed.set()
+                return
 
 
 def _watcher_loop():
-    print("[Watcher] Starting background loop...")
-    try:
-        sync_all_goals()
-    except Exception as e:
-        print(f"[Watcher] Error in initial sync: {e}")
-        
-    last_goals_mtime = 0
-    if GOALS_FILE.exists():
-        last_goals_mtime = GOALS_FILE.stat().st_mtime
-        
+    changed = threading.Event()
     observer = Observer()
-    schedule_folders(observer)
     observer.start()
-    
+    previous = None
+    retry = True
     try:
         while True:
-            time.sleep(5)
-            if GOALS_FILE.exists():
-                mtime = GOALS_FILE.stat().st_mtime
-                if mtime != last_goals_mtime:
-                    print("[Watcher] goals.json changed. Restarting observer...")
-                    last_goals_mtime = mtime
-                    observer.stop()
-                    observer.join()
-                    
-                    observer = Observer()
-                    schedule_folders(observer)
-                    observer.start()
-    except Exception as e:
-        print(f"[Watcher] Watcher thread encountered error: {e}")
+            try:
+                folders = configured_folders()
+                if folders != previous:
+                    observer.unschedule_all()
+                    for folder in folders:
+                        observer.schedule(ProjectFileHandler(Path(folder), changed), folder, recursive=True)
+                    previous = folders
+                    retry = True
+                if changed.is_set() or retry:
+                    changed.clear()
+                    retry = not sync_all_goals(folders)
+            except Exception as exc:
+                print(f"[Watcher] Project sync will retry ({type(exc).__name__}).")
+                retry = True
+            # Coalesce consecutive writes and reread project settings even without file events.
+            threading.Event().wait(5 if not retry else 15)
     finally:
         observer.stop()
         observer.join()
@@ -511,6 +499,12 @@ def query_hybrid_search(folders: list, query: str, goal_id: str = "", top_k: int
     scored_candidates = []
     
     for idx, doc in enumerate(documents):
+        if idx >= len(metadatas):
+            continue
+        metadata = metadatas[idx]
+        file = Path(metadata["file"])
+        if not file.is_file() or not indexable(Path(metadata["folder"]), file):
+            continue
         distance = distances[idx] if idx < len(distances) else DISTANCE_THRESHOLD
         
         # Calculate semantic similarity
