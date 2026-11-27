@@ -82,6 +82,9 @@ def create_app(database=None):
             raise ValueError("Set GEMINI_API_KEY in the backend environment.")
         if provider == "gemini" and model not in model_catalog()["gemini"]:
             raise ValueError("Select a model configured in VOICES_GEMINI_MODELS.")
+        flex = data.get("flex", False)
+        if type(flex) is not bool:
+            raise ValueError("Flex must be a boolean.")
         if mode not in ("read", "edit") or type(project) is not str:
             raise ValueError("Select a permission mode and project.")
         selected = project_options() if project else {}
@@ -99,6 +102,7 @@ def create_app(database=None):
         if isinstance(voice, str) and voice in voice_options():
             system += "\n\nPersona:\n" + voice_options()[voice].read_text(encoding="utf-8")[:2500]
         config = {"provider": provider, "model": model, "mode": mode, "project": project,
+                  "flex": provider == "gemini" and flex,
                   "goal": selected.get(project), "voice": voice if isinstance(voice, str) else None,
                   "prompt": prompt, "system": system,
                   "use_context": data.get("use_context") is True}

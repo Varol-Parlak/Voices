@@ -1156,6 +1156,7 @@ textarea#msgInput::placeholder {
 /* Bottom Toolbar inside Composer Box */
 .composer-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1167,6 +1168,14 @@ textarea#msgInput::placeholder {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+}
+
+.toolbar-right {
+  margin-left: auto;
+}
+
+.model-picker {
   min-width: 0;
 }
 
@@ -1212,6 +1221,21 @@ textarea#msgInput::placeholder {
 .toolbar-pill[aria-expanded="true"] {
   background: rgba(255, 255, 255, 0.06);
   color: var(--text);
+}
+
+#flexToggle {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+#flexToggle[aria-pressed="true"] {
+  background: var(--blue);
+  color: #ffffff;
+}
+
+#flexToggle:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .toolbar-pill.is-edit {
@@ -1473,6 +1497,6 @@ textarea#msgInput::placeholder {
   }
 
   .toolbar-pill {
-    max-width: 175px;
+    max-width: min(175px, 100%);
   }
 }

@@ -116,6 +116,7 @@ class Tasks:
         result.update({key: row[key] for key in ("id", "conversation", "status", "created", "updated")})
         result["voice"] = data.get("voice") or ""
         result["use_context"] = bool(data.get("use_context", True))
+        result["flex"] = data.get("flex", False)
         if row["status"] == "waiting":
             result["approval"] = data["pending"][0]
         result["undo_available"] = row["status"] in TERMINAL and bool(data.get("undo_files"))
@@ -137,7 +138,8 @@ class Tasks:
                 summary = self._summary(old)
                 saved = json.loads(old["data"])
                 keys = ("project", "provider", "model", "mode", "prompt", "voice", "use_context")
-                if summary["conversation"] != conversation or any(saved.get(key) != config.get(key) for key in keys):
+                if (summary["conversation"] != conversation or summary["flex"] != config.get("flex", False)
+                        or any(saved.get(key) != config.get(key) for key in keys)):
                     raise ValueError("This task ID already belongs to another request.")
                 return summary
             rows = db.execute(
@@ -256,22 +258,18 @@ class Tasks:
                 return
             data = json.loads(row["data"])
             self._status(db, task, "running")
-        remaining = data.get("remaining_seconds", MAX_SECONDS)
-        end = time.monotonic() + remaining
 
-        def checkpoint():
+        def check_cancelled():
             with self.transaction(write=False) as db:
                 status = self._row(db, task)["status"]
             if status in ("cancelling", "interrupted"):
                 raise Cancelled()
-            if time.monotonic() >= end:
-                raise TimeoutError("Task time limit reached.")
 
         def emit(kind, payload):
             self.emit(task, kind, payload)
 
         try:
-            status = self._run(task, data, emit, checkpoint, end)
+            status = self._run(task, data, emit, check_cancelled)
         except Cancelled:
             status = "cancelled"
         except (ValueError, OSError) as exc:
@@ -292,11 +290,19 @@ class Tasks:
                     if status == "completed":
                         self._event(db, task, "summary", {"changed": data["changed"]})
 
-    def _run(self, task, data, emit, checkpoint, end):
+    def _run(self, task, data, emit, check_cancelled):
+        end = time.monotonic() + data.get("remaining_seconds", MAX_SECONDS)
+
+        def checkpoint():
+            check_cancelled()
+            if time.monotonic() >= end:
+                raise TimeoutError("Task time limit reached.")
+
         root = Path(data["project"]).resolve() if data["project"] else None
         if root and (str(root) != data["project"] or not root.is_dir()):
             raise ValueError("The selected project folder has moved or is unavailable.")
         provider = data["provider"]
+        flex = provider == "gemini" and data.get("flex", False)
         mode = data["mode"]
         available = schemas(mode) if root else []
         if root and data.get("use_context") and not data.get("context_loaded"):
@@ -403,8 +409,17 @@ class Tasks:
                 emit(kind, payload)
 
             emit("turn", {})
-            turn = request_turn(provider, data["model"], data["system"], selected + messages,
-                                available, model_event, checkpoint, MAX_OUTPUT)
+            if flex:
+                checkpoint()
+                started = time.monotonic()
+                turn = request_turn(provider, data["model"], data["system"], selected + messages,
+                                    available, model_event, check_cancelled, MAX_OUTPUT, flex=True)
+                # Flex requests have a separate timeout and can outlast the task's tool budget.
+                end += time.monotonic() - started
+                checkpoint()
+            else:
+                turn = request_turn(provider, data["model"], data["system"], selected + messages,
+                                    available, model_event, checkpoint, MAX_OUTPUT)
             data["messages"].append(turn.message)
             data["round"] += 1
             if not turn.calls:

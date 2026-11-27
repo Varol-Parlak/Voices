@@ -22,11 +22,14 @@ class VoicesTests(unittest.TestCase):
         self.file.write_bytes(b"before\r\n")
         self.client = create_app(self.root / "tasks.sqlite3").test_client()
 
-    def start(self, mode="edit", conversation=None, provider="ollama", task=None):
+    def start(self, mode="edit", conversation=None, provider="ollama", task=None, *,
+              prompt="Change sample.txt", flex=None):
         task = task or str(uuid.uuid4())
         payload = {"id": task, "conversation": conversation or str(uuid.uuid4()),
                    "model": "model", "provider": provider, "mode": mode,
-                   "project": str(self.root), "prompt": "Change sample.txt"}
+                   "project": str(self.root), "prompt": prompt}
+        if flex is not None:
+            payload["flex"] = flex
         with patch("server.project_options", return_value={str(self.root): "test"}):
             response = self.client.post("/api/tasks", json=payload)
         self.assertEqual(response.status_code, 202, response.get_json())
@@ -128,6 +131,102 @@ class VoicesTests(unittest.TestCase):
         contents = transport.models.generate_content_stream.call_args.kwargs["contents"]
         self.assertEqual(contents[1].parts[0].thought_signature, signature)
         self.assertEqual(contents[2].parts[0].function_response.id, "read-1")
+
+    def test_gemini_flex_retries_and_preserves_history_when_toggled(self):
+        from google.genai import errors, types
+
+        def response(text, *extra_parts, finish_reason="STOP"):
+            return types.GenerateContentResponse(candidates=[types.Candidate(
+                finish_reason=finish_reason, content=types.Content(
+                    role="model", parts=[types.Part(text=text), *extra_parts],
+                ),
+            )])
+
+        def interrupted_stream():
+            call = types.Part(
+                function_call=types.FunctionCall(name="read_file", args={"path": "sample.txt"}),
+            )
+            yield response("Discard this partial response", call, finish_reason=None)
+            raise errors.ServerError(503, {"error": {"message": "Capacity"}})
+
+        clock = MagicMock(wraps=time)
+        clock.monotonic.side_effect = time.monotonic
+
+        def delayed_stream():
+            # The first Flex chunk arrives after the normal 600-second task budget.
+            clock.monotonic.side_effect = lambda: time.monotonic() + 750
+            yield response("Flex reply")
+
+        transport = MagicMock()
+        transport.__enter__.return_value = transport
+        generate = transport.models.generate_content_stream
+        generate.side_effect = [
+            iter([response("Standard reply")]),
+            errors.ClientError(429, {"error": {"message": "Rate limit"}}),
+            interrupted_stream(),
+            delayed_stream(),
+            iter([response("Last reply")]),
+        ]
+        conversation = str(uuid.uuid4())
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch(
+            "server.model_catalog", return_value={"gemini": ["model"]}
+        ), patch("google.genai.Client", return_value=transport) as client, patch(
+            "providers._wait_for_flex_retry"
+        ) as wait, patch("providers.random.uniform", return_value=2), patch(
+            "tasks.time", clock
+        ), patch("tasks.execute") as execute:
+            for prompt, flex in [("First", None), ("Second", True), ("Third", False)]:
+                url = self.start(conversation=conversation, provider="gemini", prompt=prompt, flex=flex)
+                self.assertEqual(self.wait_for(url, "completed")["flex"], bool(flex))
+                if flex:
+                    events = self.client.get(url + "/events").get_data(as_text=True)
+                    self.assertIn("Waiting in Gemini Flex queue (attempt 1/5)", events)
+                    self.assertIn("HTTP 429", events)
+                    self.assertIn("HTTP 503", events)
+                    self.assertEqual(events.count("Flex reply"), 1)
+                    self.assertNotIn("Discard this partial response", events)
+            execute.assert_not_called()
+
+        self.assertEqual([entry.args[0] for entry in wait.call_args_list], [7, 12])
+        self.assertEqual([entry.kwargs["http_options"].timeout for entry in client.call_args_list],
+                         [90_000, 900_000, 90_000])
+        requests = [entry.kwargs for entry in generate.call_args_list]
+        for index in (0, 4):
+            fields = requests[index]["config"].model_dump(exclude_none=True)
+            self.assertNotIn("service_tier", fields)
+            self.assertNotIn("http_options", fields)
+        for request in requests[1:4]:
+            self.assertEqual(request["config"].service_tier, "flex")
+            self.assertEqual(request["config"].http_options.timeout, 900_000)
+            self.assertEqual([item.parts[0].text for item in request["contents"]],
+                             ["First", "Standard reply", "Second"])
+        self.assertEqual([item.parts[0].text for item in requests[-1]["contents"]],
+                         ["First", "Standard reply", "Second", "Flex reply", "Third"])
+
+    def test_exhausted_flex_turn_is_excluded_from_history(self):
+        from google.genai import errors, types
+
+        transport = MagicMock()
+        transport.__enter__.return_value = transport
+        generate = transport.models.generate_content_stream
+        generate.side_effect = [
+            *[errors.ServerError(503, {"error": {"message": "Capacity"}}) for _ in range(5)],
+            iter([types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(
+                role="model", parts=[types.Part(text="Done")],
+            ))])]),
+        ]
+        conversation = str(uuid.uuid4())
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch(
+            "server.model_catalog", return_value={"gemini": ["model"]}
+        ), patch("google.genai.Client", return_value=transport), patch("providers._wait_for_flex_retry"):
+            url = self.start(conversation=conversation, provider="gemini", prompt="Failed", flex=True)
+            events = self.client.get(url + "/events").get_data(as_text=True)
+            self.assertIn("Gemini Flex is unavailable after 5 attempts", events)
+            self.assertEqual(self.client.get(url).get_json()["status"], "failed")
+            self.assertEqual(generate.call_count, 5)
+            url = self.start(conversation=conversation, provider="gemini", prompt="Follow-up")
+            self.wait_for(url, "completed")
+        self.assertEqual([item.parts[0].text for item in generate.call_args.kwargs["contents"]], ["Follow-up"])
 
     def test_restart_does_not_repeat_an_uncertain_command(self):
         database = self.root / "tasks.sqlite3"

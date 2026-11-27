@@ -2,6 +2,8 @@
 
 import os
 import json
+import random
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -12,6 +14,9 @@ load_dotenv()
 
 DEFAULT_MODEL = "llama3.1:8b"
 OLLAMA_URL = "http://127.0.0.1:11434"
+FLEX_TIMEOUT_MS = 900_000
+FLEX_MAX_RETRIES = 4
+FLEX_RETRY_CODES = (429, 503)
 
 
 @dataclass
@@ -34,11 +39,12 @@ def model_catalog():
     return {"ollama": local, "gemini": gemini if os.getenv("GEMINI_API_KEY") else []}
 
 
-def request_turn(provider, model, system, messages, tools, emit, checkpoint, max_output):
-    adapter = {"ollama": _ollama_turn, "gemini": _gemini_turn}.get(provider)
-    if adapter is None:
-        raise ValueError("Unknown model provider.")
-    return adapter(model, system, messages, tools, emit, checkpoint, max_output)
+def request_turn(provider, model, system, messages, tools, emit, checkpoint, max_output, *, flex=False):
+    if provider == "gemini":
+        return _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, flex=flex)
+    if provider == "ollama":
+        return _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output)
+    raise ValueError("Unknown model provider.")
 
 
 def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output):
@@ -83,7 +89,7 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output):
     return ModelTurn(message, [call["function"] for call in calls])
 
 
-def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output):
+def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *, flex):
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise ValueError("Set GEMINI_API_KEY on the server to use Gemini.")
@@ -95,43 +101,93 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output):
                                   parameters_json_schema=tool["parameters"])
         for tool in tools
     ]
+    flex_options = {}
+    if flex:
+        if "service_tier" not in types.GenerateContentConfig.model_fields:
+            raise ValueError("Gemini Flex requires google-genai 1.70 or newer. Update the requirements and restart Voices.")
+        flex_options = {"service_tier": "flex", "http_options": {"timeout": FLEX_TIMEOUT_MS}}
     config = types.GenerateContentConfig(
         system_instruction=system, max_output_tokens=max_output,
         tools=[types.Tool(function_declarations=declarations)] if declarations else None,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        **flex_options,
     )
-    # Keep all native parts, including thought signatures, for subsequent tool rounds.
-    parts = []
-    calls = []
+    contents = [types.Content.model_validate(item) for item in messages]
+    attempts = 1 + (FLEX_MAX_RETRIES if flex else 0)
+    timeout = FLEX_TIMEOUT_MS if flex else 90_000
     try:
-        with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=90000)) as client:
-            for chunk in client.models.generate_content_stream(
-                model=model, contents=[types.Content.model_validate(item) for item in messages],
-                config=config,
-            ):
+        with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout)) as client:
+            for attempt in range(1, attempts + 1):
                 checkpoint()
-                for candidate in chunk.candidates or []:
-                    if candidate.finish_reason == "MAX_TOKENS":
-                        raise ValueError("Model output limit reached.")
-                    if candidate.finish_reason and candidate.finish_reason not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
-                        raise ValueError(f"Gemini stopped with {candidate.finish_reason}.")
-                    for part in candidate.content.parts or [] if candidate.content else []:
-                        parts.append(part)
-                        if part.text and not part.thought:
-                            emit("text", {"text": part.text})
-                        if part.function_call:
-                            calls.append(part.function_call.model_dump(mode="json", exclude_none=True))
+                if flex:
+                    emit("flex_wait", {"message": f"Waiting in Gemini Flex queue (attempt {attempt}/{attempts})…"})
+                try:
+                    turn = _read_gemini_stream(client, model, contents, config, emit, checkpoint, flex)
+                except errors.APIError as exc:
+                    if not flex or exc.code not in FLEX_RETRY_CODES or attempt == attempts:
+                        raise
+                    delay = min(60, 5 * 2 ** (attempt - 1) + random.uniform(0, 5))
+                    emit("flex_wait", {"message": f"Gemini Flex returned HTTP {exc.code}. "
+                                       f"Retrying in {delay:.0f}s (attempt {attempt + 1}/{attempts})…"})
+                    _wait_for_flex_retry(delay, checkpoint)
+                    continue
+                return turn
     except errors.APIError as exc:
+        if flex and exc.code in FLEX_RETRY_CODES:
+            raise ValueError(f"Gemini Flex is unavailable after {attempts} attempts (HTTP {exc.code}). "
+                             "Try again later or turn off Flex for your next request.") from exc
         if exc.code == 429:
             raise ValueError("Gemini rate or quota limit reached. Check your Google API project.") from exc
         if exc.code in (401, 403):
             raise ValueError("Gemini credentials or model access were rejected.") from exc
+        if flex and exc.code in (400, 404):
+            raise ValueError(f"Gemini rejected the Flex request (HTTP {exc.code}). "
+                             "Check whether the model and API project support Flex and any requested tools.") from exc
         if exc.code in (400, 404) and tools:
             raise ValueError("Gemini rejected the model or tool request. Check model access and function calling support.") from exc
         raise ValueError(f"Gemini rejected the request (HTTP {exc.code}). Check model access and configuration.") from exc
+
+
+def _wait_for_flex_retry(delay, checkpoint):
+    end = time.monotonic() + delay
+    while (remaining := end - time.monotonic()) > 0:
+        checkpoint()
+        time.sleep(min(0.25, remaining))
+
+
+def _read_gemini_stream(client, model, contents, config, emit, checkpoint, flex):
+    from google.genai import types
+
+    # Keep native parts, including thought signatures, for subsequent tool rounds.
+    parts = []
+    calls = []
+    finished = False
+    stream = client.models.generate_content_stream(model=model, contents=contents, config=config)
+    for chunk in stream:
+        checkpoint()
+        for candidate in chunk.candidates or []:
+            if candidate.finish_reason == "MAX_TOKENS":
+                raise ValueError("Model output limit reached.")
+            if candidate.finish_reason and candidate.finish_reason not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
+                raise ValueError(f"Gemini stopped with {candidate.finish_reason}.")
+            finished = finished or candidate.finish_reason == "STOP"
+            for part in candidate.content.parts or [] if candidate.content else []:
+                parts.append(part)
+                if not flex and part.text and not part.thought:
+                    emit("text", {"text": part.text})
+                if part.function_call:
+                    calls.append(part.function_call.model_dump(mode="json", exclude_none=True))
+    checkpoint()
     if not parts:
         raise ValueError("Gemini returned no response.")
+    if flex and not finished:
+        raise ValueError("Gemini Flex ended before returning a complete response.")
     message = types.Content(role="model", parts=parts).model_dump(mode="json", exclude_none=True)
+    if flex:
+        emit("flex_wait", {"message": ""})
+        text = "".join(part.text for part in parts if part.text and not part.thought)
+        if text:
+            emit("text", {"text": text})
     return ModelTurn(message, calls)
 
 

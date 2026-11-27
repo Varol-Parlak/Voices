@@ -48,6 +48,8 @@ Click **Refresh options** in Voices to see the folder. Use **General chat** for 
 
 The sidebar groups saved tasks by conversation. Opening Voices again lets you reopen those tasks. **New chat** starts a separate conversation. The local task database is `memory/tasks.sqlite3`. The project index is under `memory/chroma`.
 
+For a supported Gemini model, turn on **Flex (50% off)** next to the model picker to use Google's discounted inference tier. The browser tab remembers the toggle, and each new task uses the setting at send time. You can change it between turns in the same conversation. Voices allows up to 15 minutes per Flex attempt and retries HTTP 429 and 503 up to four times on Flex. Time spent on Flex requests and retry waits is excluded from the task's normal execution budget.
+
 You can change task limits with `VOICES_MAX_SECONDS`, `VOICES_MAX_ROUNDS`, `VOICES_MAX_OUTPUT_TOKENS`, `VOICES_MAX_TOOL_CHARS`, and `VOICES_MAX_CONTEXT_CHARS` in `.env`. Time spent waiting for approval does not count toward the execution limit. Continue after cancellation or interruption starts a fresh timer. Voices drops older chat exchanges first when it reaches the context budget and keeps the current tool conversation intact.
 
 ## Check changes

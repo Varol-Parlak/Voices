@@ -32,6 +32,7 @@ const voiceDescriptions = {
   teacher: "Senior mentor, thorough & Socratic",
 };
 const pendingSubmission = "voices-pending-submission";
+const flexPreference = "voices-gemini-flex";
 
 let conversation = sessionStorage.getItem("voices-conversation") || crypto.randomUUID();
 let taskId = null;
@@ -44,6 +45,7 @@ let commandOutput = null;
 let options = null;
 let busy = false;
 let currentStatus = "";
+let flexWaitMessage = "";
 let allTasks = [];
 let searchQuery = "";
 let attachedFile = null;
@@ -54,6 +56,7 @@ const expandedConvs = new Set();
 const state = {
   provider: "ollama",
   model: "",
+  flex: sessionStorage.getItem(flexPreference) === "1",
   project: "",
   voice: "",
   mode: "read",
@@ -203,6 +206,7 @@ function syncStatusBar() {
 
 function updateStatus(value) {
   currentStatus = value || "";
+  flexWaitMessage = "";
   statusEl.textContent = statusLabel[value] || value || "";
   byId("continueTask").hidden = !["cancelled", "interrupted"].includes(value);
   byId("undoTask").hidden = true;
@@ -222,6 +226,13 @@ function syncToolbarLabels() {
 
   byId("providerLabel").textContent = state.provider === "gemini" ? "Gemini" : "Ollama";
   byId("modelLabel").textContent = state.model || "No model";
+  const flexToggle = byId("flexToggle");
+  const geminiSelected = state.provider === "gemini" && Boolean(state.model);
+  flexToggle.disabled = !geminiSelected;
+  flexToggle.setAttribute("aria-pressed", String(geminiSelected && state.flex));
+  flexToggle.title = geminiSelected
+    ? "Use Gemini Flex for the next request. Responses may take longer."
+    : "Select a Gemini model to use Flex.";
 
   byId("permissionLabel").textContent = state.mode === "edit" ? "Edit files" : "Read only";
   byId("permissionPickerBtn").classList.toggle("is-edit", state.mode === "edit");
@@ -872,6 +883,12 @@ function handleEvent(event, id) {
         });
       }
       break;
+    case "flex_wait":
+      if (currentStatus === "running") {
+        flexWaitMessage = data.message;
+        statusEl.textContent = flexWaitMessage || statusLabel.running;
+      }
+      break;
     case "approval":
       showApproval(data, id);
       break;
@@ -963,6 +980,7 @@ async function openTask(id) {
     feed.close();
   });
   feed.onerror = () => {
+    if (flexWaitMessage || terminal.has(currentStatus)) return;
     if (source === feed && !terminal.has(task.status)) statusEl.textContent = "Reconnecting…";
   };
 }
@@ -1272,6 +1290,7 @@ async function send() {
         prompt,
         provider: state.provider,
         model: state.model,
+        flex: state.provider === "gemini" && state.flex,
         project: state.project,
         mode: state.mode,
         voice: state.voice,
@@ -1410,6 +1429,12 @@ byId("useContextBtn").addEventListener("click", () => {
 });
 
 byId("refreshOptions").addEventListener("click", () => run(loadOptions));
+
+byId("flexToggle").addEventListener("click", () => {
+  state.flex = !state.flex;
+  sessionStorage.setItem(flexPreference, state.flex ? "1" : "0");
+  syncToolbarLabels();
+});
 
 historySearch.addEventListener("input", () => {
   searchQuery = historySearch.value;
