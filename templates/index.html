@@ -8,47 +8,225 @@
   <script src="scripts.js" defer></script>
 </head>
 <body>
-<div class="layout">
-  <aside class="sidebar" aria-label="Conversations and tasks">
-    <button class="new-chat-btn" id="newChat">New chat</button>
-    <div id="savedTasks"></div>
-  </aside>
-  <main class="main">
-    <div class="chat-area" id="chatArea" aria-live="polite">
-      <div class="chat-inner" id="chatInner">
-        <div class="brand-text">
-          <img src="voices_logo.svg" width="64" height="64" alt="">
-          <h1>Voices</h1>
-        </div>
+<div class="layout" id="appLayout">
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+
+  <aside class="sidebar" id="sidebar" aria-label="Conversations and history">
+    <div class="sidebar-header">
+      <div class="sidebar-brand">
+        <img src="voices_logo.svg" width="22" height="22" alt="">
+        <span class="sidebar-brand-name">Voices</span>
       </div>
+      <button class="icon-ghost-btn" type="button" id="toggleSidebar" aria-label="Collapse sidebar" title="Collapse sidebar">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+          <path d="M9 3v18"></path>
+          <path d="m15 15-3-3 3-3"></path>
+        </svg>
+      </button>
     </div>
-    <section class="input-bar" aria-label="Task controls">
+
+    <button class="new-chat-btn" type="button" id="newChat">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 5v14"></path>
+        <path d="M5 12h14"></path>
+      </svg>
+      <span>New chat</span>
+    </button>
+
+    <div class="sidebar-search">
+      <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8"></circle>
+        <path d="m21 21-4.3-4.3"></path>
+      </svg>
+      <input id="historySearch" type="search" placeholder="Search chats…" aria-label="Search conversations" autocomplete="off">
+      <button class="search-clear-btn" type="button" id="clearSearch" aria-label="Clear search" hidden>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18"></path>
+          <path d="m6 6 12 12"></path>
+        </svg>
+      </button>
+    </div>
+
+    <nav class="history-list" id="savedTasks" aria-label="Conversation history"></nav>
+  </aside>
+
+  <main class="main">
+    <header class="chat-header">
+      <div class="chat-header-left">
+        <button class="icon-ghost-btn open-sidebar-btn" type="button" id="openSidebar" aria-label="Open sidebar" title="Open sidebar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+            <path d="M9 3v18"></path>
+            <path d="m14 9 3 3-3 3"></path>
+          </svg>
+        </button>
+        <h2 class="chat-title" id="chatTitle">New chat</h2>
+      </div>
+      <div class="chat-header-right">
+        <span class="header-status-badge" id="headerStatusBadge" hidden></span>
+      </div>
+    </header>
+
+    <div class="chat-area" id="chatArea" aria-live="polite">
+      <div class="chat-inner" id="chatInner"></div>
+    </div>
+
+    <section class="input-bar" aria-label="Message composer">
       <form class="input-container" id="composer">
-        <div class="task-options">
-          <label>Project<select id="project"><option value="">General chat</option></select></label>
-          <label>Provider<select id="provider"><option value="ollama">Ollama</option><option value="gemini">Gemini</option></select></label>
-          <label>Model<select id="model" required></select></label>
-          <label>Permission<select id="permission"><option value="read">Read only</option><option value="edit">Edit files</option></select></label>
-          <label>Voice<select id="voice"><option value="">Default</option></select></label>
+        <div class="composer-status-bar" id="statusBar" hidden>
+          <span class="status-pill" id="status" role="status"></span>
+          <div class="status-actions">
+            <button class="action-pill-btn" type="button" id="continueTask" hidden>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <polygon points="6 4 20 12 6 20 6 4"></polygon>
+              </svg>
+              <span>Continue</span>
+            </button>
+            <button class="action-pill-btn" type="button" id="undoTask" hidden>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 7v6h6"></path>
+                <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path>
+              </svg>
+              <span>Undo file changes</span>
+            </button>
+          </div>
         </div>
-        <div class="task-actions">
-          <label><input id="useContext" type="checkbox" checked> Use project index</label>
-          <button type="button" id="refreshOptions">Refresh options</button>
-          <button type="button" id="stopTask" hidden>Stop</button>
-          <button type="button" id="continueTask" hidden>Continue</button>
-          <button type="button" id="undoTask" hidden>Undo file changes</button>
-          <span id="status" role="status"></span>
+
+        <p id="error" class="error-banner" role="alert"></p>
+
+        <div class="composer-shell">
+          <div class="composer-context-bar">
+            <div class="context-bar-left">
+              <div class="popover-anchor">
+                <button class="ctx-btn" type="button" id="projectPickerBtn" aria-haspopup="menu" aria-expanded="false" title="Select project folder">
+                  <svg class="ctx-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"></path>
+                  </svg>
+                  <span class="ctx-label" id="projectLabel">General chat</span>
+                  <svg class="chevron-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6"></path>
+                  </svg>
+                </button>
+                <div class="popover-menu" id="projectMenu" role="menu" hidden></div>
+              </div>
+
+              <div class="popover-anchor">
+                <button class="ctx-btn" type="button" id="voicePickerBtn" aria-haspopup="menu" aria-expanded="false" title="Select voice persona">
+                  <svg class="ctx-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                    <line x1="12" x2="12" y1="19" y2="22"></line>
+                  </svg>
+                  <span class="ctx-label" id="voiceLabel">Default</span>
+                  <svg class="chevron-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6"></path>
+                  </svg>
+                </button>
+                <div class="popover-menu" id="voiceMenu" role="menu" hidden></div>
+              </div>
+            </div>
+
+            <div class="context-bar-right">
+              <button class="ctx-btn ctx-toggle" type="button" id="useContextBtn" aria-pressed="true" title="Toggle project index retrieval">
+                <svg class="ctx-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+                  <polyline points="2 17 12 22 22 17"></polyline>
+                  <polyline points="2 12 12 17 22 12"></polyline>
+                </svg>
+                <span>Index</span>
+              </button>
+
+              <button class="ctx-btn ctx-icon-only" type="button" id="refreshOptions" aria-label="Refresh options" title="Refresh models, projects, and voices">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path>
+                  <path d="M21 3v5h-5"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="composer-box" id="composerBox">
+            <div class="attachment-preview" id="attachment" hidden>
+              <img class="attachment-thumb" id="attachmentThumb" alt="">
+              <div class="attachment-info">
+                <span class="attachment-name" id="attachmentName"></span>
+                <span class="attachment-meta" id="attachmentMeta"></span>
+              </div>
+              <button class="attachment-remove" type="button" id="removeImage" aria-label="Remove image" title="Remove image">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 6 6 18"></path>
+                  <path d="m6 6 12 12"></path>
+                </svg>
+              </button>
+            </div>
+
+            <textarea id="msgInput" aria-label="Message" placeholder="Ask Voices anything…" maxlength="12000" rows="1"></textarea>
+
+            <div class="composer-toolbar">
+              <div class="toolbar-left">
+                <label class="icon-btn attach-btn" title="Attach image" aria-label="Attach image">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 5v14"></path>
+                    <path d="M5 12h14"></path>
+                  </svg>
+                  <input id="imageUpload" class="visually-hidden" type="file" accept="image/*">
+                </label>
+
+                <div class="popover-anchor">
+                  <button class="toolbar-pill" type="button" id="modelPickerBtn" aria-haspopup="menu" aria-expanded="false" title="Select provider and model">
+                    <span class="provider-label" id="providerLabel">Ollama</span>
+                    <span class="model-label" id="modelLabel">Loading…</span>
+                    <svg class="chevron-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6"></path>
+                    </svg>
+                  </button>
+                  <div class="popover-menu popover-menu-wide" id="modelMenu" role="menu" hidden>
+                    <div id="modelMenuItems"></div>
+                    <div class="popover-footer">
+                      <p id="providerNote" class="popover-note"></p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="toolbar-right">
+                <div class="popover-anchor">
+                  <button class="toolbar-pill" type="button" id="permissionPickerBtn" aria-haspopup="menu" aria-expanded="false" title="Select permission mode">
+                    <svg class="shield-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                    </svg>
+                    <span id="permissionLabel">Read only</span>
+                    <svg class="chevron-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6"></path>
+                    </svg>
+                  </button>
+                  <div class="popover-menu popover-menu-right" id="permissionMenu" role="menu" hidden></div>
+                </div>
+
+                <button class="send-btn" type="submit" id="sendBtn" aria-label="Send message" title="Send (Enter)">
+                  <svg class="icon-send" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 12h14"></path>
+                    <path d="m12 5 7 7-7 7"></path>
+                  </svg>
+                  <svg class="icon-stop" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="4" y="4" width="16" height="16" rx="3"></rect>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
-        <p id="providerNote" class="task-note"></p>
-        <div class="input-inner">
-          <label class="new-chat-btn image-label">Image<input id="imageUpload" type="file" accept="image/*"></label>
-          <textarea id="msgInput" placeholder="Message Voices…" maxlength="12000" rows="2"></textarea>
-          <button class="new-chat-btn" type="submit" id="sendBtn">Send</button>
-        </div>
-        <p id="error" class="task-note" role="alert"></p>
       </form>
     </section>
   </main>
 </div>
+
+<template id="emptyChat">
+  <div class="welcome-hero">
+    <img src="voices_logo.svg" width="56" height="56" alt="">
+    <h1>Voices</h1>
+  </div>
+</template>
 </body>
 </html>

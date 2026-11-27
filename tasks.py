@@ -114,6 +114,8 @@ class Tasks:
         data = json.loads(row["data"])
         result = {key: data[key] for key in ("project", "provider", "model", "mode", "prompt", "changed")}
         result.update({key: row[key] for key in ("id", "conversation", "status", "created", "updated")})
+        result["voice"] = data.get("voice") or ""
+        result["use_context"] = bool(data.get("use_context", True))
         if row["status"] == "waiting":
             result["approval"] = data["pending"][0]
         result["undo_available"] = row["status"] in TERMINAL and bool(data.get("undo_files"))
@@ -303,8 +305,14 @@ class Tasks:
             try:
                 goal = data["goal"]
                 profile = get_goal_profile(goal, load_goals())[:2400] if goal else ""
-                excerpts = get_relevant_chunks([str(root)], data["prompt"], goal_id=goal or "")[:6000]
-                data["system"] += "\n\nProject profile and retrieved excerpts:\n" + profile + "\n" + excerpts
+                excerpts = get_relevant_chunks([str(root)], data["prompt"], goal_id=goal or "")
+                if profile:
+                    data["system"] += "\n\nProject profile:\n" + profile
+                if excerpts:
+                    data["system"] += (
+                        "\n\nIndexed excerpts (search hints). Verify relevant code in the current file "
+                        "before relying on an excerpt to diagnose a bug or make a change.\n" + excerpts
+                    )
             except Exception:
                 emit("notice", {"message": "Project retrieval is unavailable. File tools can still inspect the project."})
             data["context_loaded"] = True

@@ -17,6 +17,7 @@ PROJECTS_FILE       = BASE_DIR / "projects.json"   # Legacy fallback
 INDEX_CACHE_FILE    = CHROMA_DIR.parent / "project_index_v3.json"
 CHUNK_SIZE          = 20   
 TOP_K_CHUNKS        = 4    
+MAX_EXCERPT_CHARS   = 3000
 INDEXED_EXTENSIONS  = {".py", ".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".html", ".css", ".js"}
 DISTANCE_THRESHOLD  = 400.0
 
@@ -523,12 +524,24 @@ def query_hybrid_search(folders: list, query: str, goal_id: str = "", top_k: int
             })
             
     scored_candidates.sort(key=lambda x: x["score"], reverse=True)
-    top_candidates = scored_candidates[:top_k]
-    
-    if not top_candidates:
-        return ""
-        
-    return "\n\n".join(c["doc"] for c in top_candidates)
+
+    excerpts = []
+    seen = set()
+    remaining = MAX_EXCERPT_CHARS
+    for candidate in scored_candidates:
+        if len(excerpts) >= top_k:
+            break
+        document = candidate["doc"]
+        # The first line identifies the file and line range. Compare the code itself.
+        body = document.partition("\n")[2].strip()
+        cost = len(document) + (2 if excerpts else 0)
+        if not body or body in seen or cost > remaining:
+            continue
+        excerpts.append(document)
+        seen.add(body)
+        remaining -= cost
+
+    return "\n\n".join(excerpts)
 
 
 def get_relevant_chunks(folders: list, query: str, goal_id: str = "", top_k: int = TOP_K_CHUNKS) -> str:

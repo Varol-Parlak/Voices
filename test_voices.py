@@ -215,6 +215,28 @@ class VoicesTests(unittest.TestCase):
         self.assertEqual([message["role"] for message in messages], ["user", "assistant", "tool"])
         self.assertIn("before", messages[-1]["content"])
 
+    def test_retrieval_fits_whole_unique_excerpts_into_budget(self):
+        from context import MAX_EXCERPT_CHARS, get_relevant_chunks
+
+        first = "# [sample.txt lines 1-1]\nfirst match"
+        duplicate = "# [sample.txt lines 2-2]\nfirst match"
+        oversized = "# [sample.txt lines 3-3]\nmatch " + "x" * MAX_EXCERPT_CHARS
+        last = "# [sample.txt lines 4-4]\nlast match"
+        documents = [first, duplicate, oversized, last]
+        metadata = {"folder": str(self.root), "file": str(self.file)}
+        index = MagicMock()
+        index.count.return_value = len(documents)
+        index.query.return_value = {
+            "documents": [documents],
+            "distances": [[0.1, 0.2, 0.3, 0.4]],
+            "metadatas": [[metadata] * len(documents)],
+        }
+
+        with patch("context._get_project_col", return_value=index), patch("context.indexable", return_value=True):
+            excerpts = get_relevant_chunks([str(self.root)], "match", top_k=2)
+
+        self.assertEqual(excerpts, first + "\n\n" + last)
+
     def test_reindex_keeps_previous_entries_on_failure_and_removes_deleted_files(self):
         from context import sync_all_goals
 

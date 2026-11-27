@@ -1,30 +1,126 @@
 ﻿"use strict";
 
 const byId = id => document.getElementById(id);
+const appLayout = byId("appLayout");
 const composer = byId("composer");
+const composerBox = byId("composerBox");
 const chat = byId("chatInner");
-const provider = byId("provider");
-const model = byId("model");
-const project = byId("project");
-const status = byId("status");
-const error = byId("error");
+const chatArea = byId("chatArea");
+const msgInput = byId("msgInput");
+const sendBtn = byId("sendBtn");
+const statusEl = byId("status");
+const statusBar = byId("statusBar");
+const errorEl = byId("error");
 const imageUpload = byId("imageUpload");
+const historySearch = byId("historySearch");
+const clearSearch = byId("clearSearch");
+
 const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
-const statusLabel = {waiting: "Waiting for approval"};
+const activeStatuses = new Set(["queued", "running", "waiting", "cancelling"]);
+const statusLabel = {
+  queued: "Queued",
+  running: "Thinking",
+  waiting: "Waiting for approval",
+  cancelling: "Stopping",
+  completed: "Completed",
+  failed: "Failed",
+  cancelled: "Stopped",
+  interrupted: "Interrupted",
+};
+const voiceDescriptions = {
+  friend: "Casual, direct, technical depth",
+  teacher: "Senior mentor, thorough & Socratic",
+};
 const pendingSubmission = "voices-pending-submission";
+
 let conversation = sessionStorage.getItem("voices-conversation") || crypto.randomUUID();
 let taskId = null;
 let source = null;
-let answer = null;
+let answerWrap = null;
+let answerRaw = "";
+let renderPending = false;
 let approval = null;
 let commandOutput = null;
 let options = null;
 let busy = false;
+let currentStatus = "";
+let allTasks = [];
+let searchQuery = "";
+let attachedFile = null;
+let attachmentUrl = null;
+let uploadAbort = null;
+const expandedConvs = new Set();
+
+const state = {
+  provider: "ollama",
+  model: "",
+  project: "",
+  voice: "",
+  mode: "read",
+  useContext: true,
+};
+
+function createSvg(tag, attrs, children = []) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    el.setAttribute(key, value);
+  }
+  for (const child of children) el.append(child);
+  return el;
+}
+
+function checkSvg() {
+  const path = createSvg("path", { d: "M20 6 9 17l-5-5" });
+  return createSvg("svg", {
+    class: "popover-check",
+    width: "14",
+    height: "14",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": "2.4",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+  }, [path]);
+}
+
+function chevronSvg() {
+  const path = createSvg("path", { d: "m6 9 6 6 6-6" });
+  return createSvg("svg", {
+    class: "step-chevron",
+    width: "14",
+    height: "14",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": "2",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+  }, [path]);
+}
+
+function copyIconSvg() {
+  const rect = createSvg("rect", { x: "9", y: "9", width: "13", height: "13", rx: "2" });
+  const path = createSvg("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" });
+  return createSvg("svg", {
+    width: "12",
+    height: "12",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": "2",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+  }, [rect, path]);
+}
 
 async function api(path, data) {
   const response = await fetch(path, data === undefined ? {} : {
     method: "POST",
-    headers: {"Content-Type": "application/json"},
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
   const payload = await response.json().catch(() => ({}));
@@ -36,111 +132,733 @@ async function api(path, data) {
   return payload;
 }
 
-function updateModels() {
-  const previous = model.value;
-  model.replaceChildren();
-  for (const name of options?.models[provider.value] || []) {
-    model.add(new Option(name, name));
+function formatName(value) {
+  return value.replaceAll("_", " ").replace(/\b\w/g, ch => ch.toUpperCase());
+}
+
+function projectName(path) {
+  if (!path) return "";
+  const goal = options?.projects?.[path];
+  if (goal) return formatName(goal);
+  return path.split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
+function relativeTime(ts) {
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (diff < 60) return "Just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  const date = new Date(ts * 1000);
+  const now = new Date();
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (date >= yesterday) return "Yesterday";
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isTaskActive() {
+  return activeStatuses.has(currentStatus) || Boolean(uploadAbort);
+}
+
+function syncSendStopButton() {
+  const active = isTaskActive();
+  sendBtn.classList.toggle("is-stop", active);
+  if (active) {
+    sendBtn.disabled = currentStatus === "cancelling";
+    sendBtn.setAttribute("aria-label", "Stop task");
+    sendBtn.title = "Stop task";
+  } else {
+    const hasContent = Boolean(msgInput.value.trim() || attachedFile);
+    sendBtn.disabled = busy || !hasContent;
+    sendBtn.setAttribute("aria-label", "Send message");
+    sendBtn.title = "Send (Enter)";
   }
-  if ([...model.options].some(option => option.value === previous)) model.value = previous;
-  byId("providerNote").textContent = provider.value === "gemini"
-    ? options?.gemini_configured
-      ? "Gemini receives the prompt, relevant chat history, enabled project context, and tool results."
-      : "Set GEMINI_API_KEY and VOICES_GEMINI_MODELS on the server, then refresh options."
-    : "Ollama processes this task on your computer.";
 }
 
-async function loadOptions() {
-  options = await api("/api/options");
-  const previousProject = project.value;
-  const voice = byId("voice");
-  const previousVoice = voice.value;
-  project.replaceChildren(new Option("General chat", ""));
-  for (const [path, goal] of Object.entries(options.projects)) {
-    project.add(new Option(`${goal.replaceAll("_", " ")} · ${path}`, path));
+function syncStatusBar() {
+  const continueHidden = byId("continueTask").hidden;
+  const undoHidden = byId("undoTask").hidden;
+  const hasStatus = Boolean(statusEl.textContent);
+  statusBar.hidden = !hasStatus && continueHidden && undoHidden;
+
+  const badge = byId("headerStatusBadge");
+  if (!currentStatus || currentStatus === "completed") {
+    badge.hidden = true;
+    badge.className = "header-status-badge";
+  } else {
+    badge.hidden = false;
+    badge.textContent = statusLabel[currentStatus] || currentStatus;
+    badge.className = "header-status-badge";
+    if (currentStatus === "waiting") badge.classList.add("is-waiting");
+    if (currentStatus === "failed") badge.classList.add("is-failed");
   }
-  if (Object.hasOwn(options.projects, previousProject)) project.value = previousProject;
-  voice.replaceChildren(new Option("Default", ""));
-  for (const name of options.voices) voice.add(new Option(name, name));
-  if (options.voices.includes(previousVoice)) voice.value = previousVoice;
-  updateModels();
-}
-
-function addMessage(text, kind = "ai", tag = "div") {
-  const node = document.createElement(tag);
-  node.className = `msg msg-${kind} task-message`;
-  node.textContent = text;
-  chat.append(node);
-  scroll();
-  return node;
-}
-
-function scroll() {
-  const area = byId("chatArea");
-  area.scrollTop = area.scrollHeight;
-}
-
-function details(title, text, open = false) {
-  const node = document.createElement("details");
-  node.className = "task-detail";
-  node.open = open;
-  const summary = document.createElement("summary");
-  summary.textContent = title;
-  const pre = document.createElement("pre");
-  pre.textContent = text;
-  node.append(summary, pre);
-  chat.append(node);
-  scroll();
-  return [node, pre];
+  syncSendStopButton();
 }
 
 function updateStatus(value) {
-  status.textContent = statusLabel[value] || value;
-  byId("stopTask").hidden = !["queued", "running", "waiting"].includes(value);
+  currentStatus = value || "";
+  statusEl.textContent = statusLabel[value] || value || "";
   byId("continueTask").hidden = !["cancelled", "interrupted"].includes(value);
   byId("undoTask").hidden = true;
+  syncStatusBar();
 }
 
 function updateUndoControls(task) {
   byId("undoTask").hidden = !task.undo_available;
   if (task.undo_started) byId("continueTask").hidden = true;
+  syncStatusBar();
+}
+
+function syncToolbarLabels() {
+  byId("projectLabel").textContent = state.project ? projectName(state.project) : "General chat";
+  byId("voiceLabel").textContent = state.voice ? formatName(state.voice) : "Default";
+  byId("voicePickerBtn").classList.toggle("is-active", Boolean(state.voice));
+
+  byId("providerLabel").textContent = state.provider === "gemini" ? "Gemini" : "Ollama";
+  byId("modelLabel").textContent = state.model || "No model";
+
+  byId("permissionLabel").textContent = state.mode === "edit" ? "Edit files" : "Read only";
+  byId("permissionPickerBtn").classList.toggle("is-edit", state.mode === "edit");
+
+  const useContextBtn = byId("useContextBtn");
+  useContextBtn.setAttribute("aria-pressed", String(state.useContext));
+  useContextBtn.classList.toggle("is-dimmed", !state.project);
+
+  byId("providerNote").textContent = state.provider === "gemini"
+    ? options?.gemini_configured
+      ? "Gemini receives the prompt, relevant chat history, enabled project context, and tool results."
+      : "Set GEMINI_API_KEY and VOICES_GEMINI_MODELS on the server, then refresh options."
+    : "Ollama processes this task locally on your computer.";
+}
+
+function createPopoverItem(title, subtitle, selected, onClick, disabled = false) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "popover-item";
+  btn.setAttribute("role", "menuitemradio");
+  btn.setAttribute("aria-checked", String(selected));
+  if (selected) btn.classList.add("is-selected");
+  btn.disabled = disabled;
+
+  const main = document.createElement("div");
+  main.className = "popover-item-main";
+  const titleEl = document.createElement("span");
+  titleEl.className = "popover-item-title";
+  titleEl.textContent = title;
+  main.append(titleEl);
+  if (subtitle) {
+    const subEl = document.createElement("span");
+    subEl.className = "popover-item-sub";
+    subEl.textContent = subtitle;
+    main.append(subEl);
+  }
+  btn.append(main, checkSvg());
+  btn.addEventListener("click", () => {
+    onClick();
+    closeAllMenus();
+  });
+  return btn;
+}
+
+function renderProjectMenu() {
+  const menu = byId("projectMenu");
+  menu.replaceChildren();
+  const label = document.createElement("div");
+  label.className = "popover-section-label";
+  label.textContent = "Workspace";
+  menu.append(label);
+
+  menu.append(createPopoverItem("General chat", "No project folder tools", !state.project, () => {
+    state.project = "";
+    if (state.mode === "edit") state.mode = "read";
+    syncAllMenusAndLabels();
+  }));
+
+  const entries = Object.entries(options?.projects || {});
+  if (entries.length) {
+    const div = document.createElement("div");
+    div.className = "popover-divider";
+    menu.append(div);
+    for (const [path, goal] of entries) {
+      menu.append(createPopoverItem(formatName(goal), path, state.project === path, () => {
+        state.project = path;
+        syncAllMenusAndLabels();
+      }));
+    }
+  }
+}
+
+function renderVoiceMenu() {
+  const menu = byId("voiceMenu");
+  menu.replaceChildren();
+  const label = document.createElement("div");
+  label.className = "popover-section-label";
+  label.textContent = "Persona";
+  menu.append(label);
+
+  menu.append(createPopoverItem("Default", "Standard Voices engineering assistant", !state.voice, () => {
+    state.voice = "";
+    syncAllMenusAndLabels();
+  }));
+
+  for (const name of options?.voices || []) {
+    menu.append(createPopoverItem(
+      formatName(name),
+      voiceDescriptions[name] || "Custom voice persona",
+      state.voice === name,
+      () => {
+        state.voice = name;
+        syncAllMenusAndLabels();
+      },
+    ));
+  }
+}
+
+function renderModelMenu() {
+  const container = byId("modelMenuItems");
+  container.replaceChildren();
+  const catalog = options?.models || {};
+
+  const groups = [
+    { key: "ollama", heading: "Ollama · Local" },
+    { key: "gemini", heading: "Gemini · Cloud" },
+  ];
+
+  groups.forEach((group, idx) => {
+    const list = catalog[group.key] || [];
+    if (idx > 0) {
+      const div = document.createElement("div");
+      div.className = "popover-divider";
+      container.append(div);
+    }
+    const heading = document.createElement("div");
+    heading.className = "popover-section-label";
+    heading.textContent = group.heading;
+    container.append(heading);
+
+    if (!list.length) {
+      const empty = document.createElement("div");
+      empty.className = "popover-note";
+      empty.style.padding = "4px 9px 6px";
+      empty.textContent = group.key === "gemini"
+        ? "Not configured (set GEMINI_API_KEY & VOICES_GEMINI_MODELS)"
+        : "No local models detected";
+      container.append(empty);
+      return;
+    }
+
+    for (const modelName of list) {
+      const selected = state.provider === group.key && state.model === modelName;
+      container.append(createPopoverItem(modelName, null, selected, () => {
+        state.provider = group.key;
+        state.model = modelName;
+        syncAllMenusAndLabels();
+      }));
+    }
+  });
+}
+
+function renderPermissionMenu() {
+  const menu = byId("permissionMenu");
+  menu.replaceChildren();
+  const label = document.createElement("div");
+  label.className = "popover-section-label";
+  label.textContent = "Tool Permissions";
+  menu.append(label);
+
+  menu.append(createPopoverItem(
+    "Read only",
+    "Inspect files without modifying workspace",
+    state.mode === "read",
+    () => {
+      state.mode = "read";
+      syncAllMenusAndLabels();
+    },
+  ));
+
+  const hasProject = Boolean(state.project);
+  menu.append(createPopoverItem(
+    "Edit files",
+    hasProject ? "Allow file edits & approved commands" : "Select a project first",
+    state.mode === "edit",
+    () => {
+      state.mode = "edit";
+      syncAllMenusAndLabels();
+    },
+    !hasProject,
+  ));
+}
+
+function syncAllMenusAndLabels() {
+  syncToolbarLabels();
+  renderProjectMenu();
+  renderVoiceMenu();
+  renderModelMenu();
+  renderPermissionMenu();
+}
+
+const menuPairs = [
+  ["projectPickerBtn", "projectMenu"],
+  ["voicePickerBtn", "voiceMenu"],
+  ["modelPickerBtn", "modelMenu"],
+  ["permissionPickerBtn", "permissionMenu"],
+];
+
+function closeAllMenus() {
+  for (const [btnId, menuId] of menuPairs) {
+    byId(btnId).setAttribute("aria-expanded", "false");
+    byId(menuId).hidden = true;
+  }
+}
+
+function toggleMenu(btnId, menuId) {
+  const menu = byId(menuId);
+  const btn = byId(btnId);
+  const opening = menu.hidden;
+  closeAllMenus();
+  if (!opening) return;
+
+  menu.hidden = false;
+  btn.setAttribute("aria-expanded", "true");
+  menu.style.transform = "";
+  const rect = menu.getBoundingClientRect();
+  if (rect.right > window.innerWidth - 12) {
+    menu.style.transform = `translateX(${window.innerWidth - 12 - rect.right}px)`;
+  } else if (rect.left < 12) {
+    menu.style.transform = `translateX(${12 - rect.left}px)`;
+  }
+}
+
+async function loadOptions() {
+  const refreshBtn = byId("refreshOptions");
+  refreshBtn.classList.add("is-spinning");
+  try {
+    options = await api("/api/options");
+    if (state.project && !Object.hasOwn(options.projects, state.project)) {
+      state.project = "";
+      if (state.mode === "edit") state.mode = "read";
+    }
+    if (state.voice && !options.voices.includes(state.voice)) {
+      state.voice = "";
+    }
+    const available = options.models[state.provider] || [];
+    if (!available.includes(state.model)) {
+      if (available.length) {
+        state.model = available[0];
+      } else {
+        const fallback = Object.entries(options.models).find(([, list]) => list.length);
+        if (fallback) {
+          state.provider = fallback[0];
+          state.model = fallback[1][0];
+        } else {
+          state.model = "";
+        }
+      }
+    }
+    syncAllMenusAndLabels();
+    renderTasks();
+  } finally {
+    refreshBtn.classList.remove("is-spinning");
+  }
+}
+
+/* Safe XSS-free Markdown Renderer */
+function renderInline(text) {
+  const frag = document.createDocumentFragment();
+  const tokenRegex = /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*|\[[^\]\n]+\]\((https?:\/\/[^\s)]+)\))/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      frag.append(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith("`")) {
+      const code = document.createElement("code");
+      code.className = "inline-code";
+      code.textContent = token.slice(1, -1);
+      frag.append(code);
+    } else if (token.startsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.append(renderInline(token.slice(2, -2)));
+      frag.append(strong);
+    } else if (token.startsWith("~~")) {
+      const del = document.createElement("del");
+      del.append(renderInline(token.slice(2, -2)));
+      frag.append(del);
+    } else if (token.startsWith("*")) {
+      const em = document.createElement("em");
+      em.append(renderInline(token.slice(1, -1)));
+      frag.append(em);
+    } else if (token.startsWith("[")) {
+      const closeBracket = token.indexOf("](");
+      const label = token.slice(1, closeBracket);
+      const href = match[2];
+      const link = document.createElement("a");
+      link.href = href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = label;
+      frag.append(link);
+    }
+    lastIndex = tokenRegex.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    frag.append(document.createTextNode(text.slice(lastIndex)));
+  }
+  return frag;
+}
+
+function attachCopyHandler(btn, getText) {
+  btn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(getText());
+      const span = btn.querySelector("span");
+      if (span) {
+        const orig = span.textContent;
+        span.textContent = "Copied";
+        setTimeout(() => { span.textContent = orig; }, 1400);
+      }
+    } catch {
+      // Clipboard unavailable in restricted contexts.
+    }
+  });
+}
+
+function buildCodeBlock(lang, codeText) {
+  const wrapper = document.createElement("div");
+  wrapper.className = "code-block";
+
+  const header = document.createElement("div");
+  header.className = "code-block-header";
+  const langEl = document.createElement("span");
+  langEl.textContent = lang || "code";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "code-copy-btn";
+  const copyLabel = document.createElement("span");
+  copyLabel.textContent = "Copy";
+  copyBtn.append(copyIconSvg(), copyLabel);
+  attachCopyHandler(copyBtn, () => codeText);
+
+  header.append(langEl, copyBtn);
+  const pre = document.createElement("pre");
+  const code = document.createElement("code");
+  code.textContent = codeText;
+  pre.append(code);
+  wrapper.append(header, pre);
+  return wrapper;
+}
+
+function renderBlocks(text, target) {
+  const lines = text.split("\n");
+  let i = 0;
+  let paragraph = [];
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    const p = document.createElement("p");
+    paragraph.forEach((line, idx) => {
+      if (idx > 0) p.append(document.createElement("br"));
+      p.append(renderInline(line));
+    });
+    target.append(p);
+    paragraph = [];
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      flushParagraph();
+      i++;
+      continue;
+    }
+
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      flushParagraph();
+      const h = document.createElement(`h${headingMatch[1].length}`);
+      h.append(renderInline(headingMatch[2]));
+      target.append(h);
+      i++;
+      continue;
+    }
+
+    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      flushParagraph();
+      target.append(document.createElement("hr"));
+      i++;
+      continue;
+    }
+
+    if (trimmed.startsWith("> ")) {
+      flushParagraph();
+      const quote = document.createElement("blockquote");
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trim().startsWith("> ")) {
+        quoteLines.push(lines[i].trim().slice(2));
+        i++;
+      }
+      renderBlocks(quoteLines.join("\n"), quote);
+      target.append(quote);
+      continue;
+    }
+
+    if (/^[-*]\s+/.test(trimmed)) {
+      flushParagraph();
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+        const li = document.createElement("li");
+        li.append(renderInline(lines[i].trim().replace(/^[-*]\s+/, "")));
+        ul.append(li);
+        i++;
+      }
+      target.append(ul);
+      continue;
+    }
+
+    if (/^\d+\.\s+/.test(trimmed)) {
+      flushParagraph();
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+        const li = document.createElement("li");
+        li.append(renderInline(lines[i].trim().replace(/^\d+\.\s+/, "")));
+        ol.append(li);
+        i++;
+      }
+      target.append(ol);
+      continue;
+    }
+
+    paragraph.push(line);
+    i++;
+  }
+  flushParagraph();
+}
+
+function renderMarkdown(text) {
+  const frag = document.createDocumentFragment();
+  const normalized = text.replace(/\r\n/g, "\n");
+  const fenceRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match;
+
+  while ((match = fenceRegex.exec(normalized)) !== null) {
+    if (match.index > lastIndex) {
+      renderBlocks(normalized.slice(lastIndex, match.index), frag);
+    }
+    frag.append(buildCodeBlock(match[1], match[2].replace(/\n$/, "")));
+    lastIndex = fenceRegex.lastIndex;
+  }
+
+  const tail = normalized.slice(lastIndex);
+  // Handle unclosed streaming fence gracefully
+  const unclosed = /^([\s\S]*?)```([a-zA-Z0-9_+-]*)\n([\s\S]*)$/.exec(tail);
+  if (unclosed) {
+    if (unclosed[1]) renderBlocks(unclosed[1], frag);
+    frag.append(buildCodeBlock(unclosed[2], unclosed[3]));
+  } else if (tail) {
+    renderBlocks(tail, frag);
+  }
+  return frag;
+}
+
+function scrollToBottom() {
+  chatArea.scrollTop = chatArea.scrollHeight;
+}
+
+function addUserMessage(text) {
+  chat.querySelector(".welcome-hero")?.remove();
+  const node = document.createElement("div");
+  node.className = "msg msg-user";
+  node.textContent = text;
+  chat.append(node);
+  scrollToBottom();
+  return node;
+}
+
+function createAiMessage() {
+  chat.querySelector(".welcome-hero")?.remove();
+  const wrap = document.createElement("div");
+  wrap.className = "msg-ai-wrap";
+
+  const body = document.createElement("div");
+  body.className = "msg msg-ai";
+
+  const actions = document.createElement("div");
+  actions.className = "msg-actions";
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "msg-action-btn";
+  const copyText = document.createElement("span");
+  copyText.textContent = "Copy";
+  copyBtn.append(copyIconSvg(), copyText);
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(wrap.dataset.raw || body.textContent || "");
+      copyText.textContent = "Copied";
+      setTimeout(() => { copyText.textContent = "Copy"; }, 1400);
+    } catch {
+      // Clipboard unavailable.
+    }
+  });
+  actions.append(copyBtn);
+
+  wrap.append(body, actions);
+  chat.append(wrap);
+  scrollToBottom();
+  return wrap;
+}
+
+function scheduleAnswerRender() {
+  if (renderPending || !answerWrap) return;
+  renderPending = true;
+  requestAnimationFrame(() => {
+    renderPending = false;
+    flushAnswerRender();
+  });
+}
+
+function flushAnswerRender() {
+  if (!answerWrap) return;
+  const body = answerWrap.querySelector(".msg-ai");
+  answerWrap.dataset.raw = answerRaw;
+  body.replaceChildren(renderMarkdown(answerRaw));
+  scrollToBottom();
+}
+
+function addNotice(message, isError = false) {
+  chat.querySelector(".welcome-hero")?.remove();
+  const card = document.createElement("div");
+  card.className = isError ? "notice-card is-error" : "notice-card";
+  card.textContent = message;
+  chat.append(card);
+  scrollToBottom();
+}
+
+function renderDiff(diffText) {
+  const container = document.createElement("div");
+  container.className = "diff-view";
+  for (const line of diffText.split("\n")) {
+    const row = document.createElement("div");
+    row.className = "diff-line";
+    if (line.startsWith("+++") || line.startsWith("---")) row.classList.add("diff-meta");
+    else if (line.startsWith("+")) row.classList.add("diff-add");
+    else if (line.startsWith("-")) row.classList.add("diff-del");
+    else if (line.startsWith("@@")) row.classList.add("diff-hunk");
+    row.textContent = line;
+    container.append(row);
+  }
+  return container;
+}
+
+function addStepCard(title, content, { open = false, badge = "", badgeKind = "", isDiff = false } = {}) {
+  chat.querySelector(".welcome-hero")?.remove();
+  const card = document.createElement("details");
+  card.className = "step-card";
+  card.open = open;
+
+  const summary = document.createElement("summary");
+  const titleSpan = document.createElement("span");
+  titleSpan.textContent = title;
+  summary.append(titleSpan);
+
+  if (badge) {
+    const badgeEl = document.createElement("span");
+    badgeEl.className = `step-badge ${badgeKind}`.trim();
+    badgeEl.textContent = badge;
+    summary.append(badgeEl);
+  }
+  summary.append(chevronSvg());
+
+  const body = document.createElement("div");
+  body.className = "step-card-body";
+  let pre = null;
+  if (isDiff) {
+    body.append(renderDiff(content));
+  } else {
+    pre = document.createElement("pre");
+    pre.textContent = content;
+    body.append(pre);
+  }
+
+  card.append(summary, body);
+  chat.append(card);
+  scrollToBottom();
+  return [card, pre];
 }
 
 function showApproval(action, id) {
   approval?.remove();
   const call = action.call;
-  const [node] = details(
-    `Approve ${call.name.replaceAll("_", " ")}?`,
-    `${action.directory}\n${JSON.stringify(call.args || call.arguments, null, 2)}`, true,
-  );
+  const card = document.createElement("div");
+  card.className = "approval-card";
+
+  const header = document.createElement("div");
+  header.className = "approval-header";
+  const title = document.createElement("span");
+  title.className = "approval-title";
+  title.textContent = `Approve ${call.name.replaceAll("_", " ")}?`;
+  const dir = document.createElement("span");
+  dir.className = "approval-dir";
+  dir.textContent = action.directory;
+  header.append(title, dir);
+
+  const pre = document.createElement("pre");
+  pre.textContent = JSON.stringify(call.args || call.arguments, null, 2);
+  card.append(header, pre);
+
   if (call.name === "run_command") {
     const caution = document.createElement("p");
+    caution.className = "approval-caution";
     caution.textContent = "The working directory sets the starting location. This command runs with your account permissions.";
-    node.append(caution);
+    card.append(caution);
   }
+
+  const btns = document.createElement("div");
+  btns.className = "approval-buttons";
   for (const approved of [true, false]) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "new-chat-btn";
+    button.className = approved ? "btn-approve" : "btn-reject";
     button.textContent = approved ? "Approve once" : "Reject";
     button.addEventListener("click", () => run(() =>
-      api(`/api/tasks/${id}/decision`, {action: action.id, approved})));
-    node.append(button);
+      api(`/api/tasks/${id}/decision`, { action: action.id, approved })));
+    btns.append(button);
   }
-  approval = node;
+  card.append(btns);
+  chat.append(card);
+  scrollToBottom();
+  approval = card;
 }
 
 function handleEvent(event, id) {
-  const {kind, data} = JSON.parse(event.data);
+  const { kind, data } = JSON.parse(event.data);
   switch (kind) {
     case "turn":
-      answer = null;
+      flushAnswerRender();
+      answerWrap = null;
+      answerRaw = "";
       break;
     case "text":
-      answer ||= addMessage("");
-      answer.append(document.createTextNode(data.text));
+      if (!answerWrap) {
+        answerWrap = createAiMessage();
+        answerRaw = "";
+      }
+      answerRaw += data.text;
+      scheduleAnswerRender();
       break;
     case "status":
+      flushAnswerRender();
       updateStatus(data.status);
       if (data.status !== "waiting") {
         approval?.remove();
@@ -159,30 +877,50 @@ function handleEvent(event, id) {
       break;
     case "tool_started":
       commandOutput = null;
-      details(data.call.name, JSON.stringify(data.call.args || data.call.arguments, null, 2));
-      break;
-    case "tool_result":
-      details(
-        data.exit_code === undefined ? `${data.name} result` : `${data.name} · exit ${data.exit_code}`,
-        data.diff || JSON.stringify(data, null, 2), Boolean(data.diff),
+      addStepCard(
+        `Running ${data.call.name.replaceAll("_", " ")}`,
+        JSON.stringify(data.call.args || data.call.arguments, null, 2),
       );
       break;
+    case "tool_result": {
+      const hasError = Boolean(data.error);
+      let badge = "";
+      let badgeKind = "";
+      if (data.exit_code !== undefined) {
+        badge = `exit ${data.exit_code}`;
+        badgeKind = data.exit_code === 0 ? "is-ok" : "is-err";
+      } else if (hasError) {
+        badge = "error";
+        badgeKind = "is-err";
+      } else if (data.changed) {
+        badge = "updated";
+        badgeKind = "is-ok";
+      }
+      addStepCard(
+        `${data.name.replaceAll("_", " ")} result`,
+        data.diff || JSON.stringify(data, null, 2),
+        { open: Boolean(data.diff), badge, badgeKind, isDiff: Boolean(data.diff) },
+      );
+      break;
+    }
     case "command_output":
-      if (!commandOutput) [, commandOutput] = details("Command output", "", true);
+      if (!commandOutput) [, commandOutput] = addStepCard("Command output", "", { open: true });
       commandOutput.append(document.createTextNode(`[${data.stream}] ${data.text}`));
       break;
     case "error":
+      addNotice(data.message, true);
+      break;
     case "notice":
-      addMessage(data.message);
+      addNotice(data.message, false);
       break;
     case "summary":
-      if (data.changed.length) details("Files changed by this task", data.changed.join("\n"));
+      if (data.changed.length) addStepCard("Files changed", data.changed.join("\n"));
       break;
     case "undo":
-      addMessage(`Undid changes to ${data.path}.`);
+      addNotice(`Undid changes to ${data.path}.`, false);
       break;
   }
-  scroll();
+  scrollToBottom();
 }
 
 async function openTask(id) {
@@ -194,60 +932,221 @@ async function openTask(id) {
   conversation = task.conversation;
   sessionStorage.setItem("voices-conversation", conversation);
   sessionStorage.setItem("voices-task", id);
+
   if (options) {
-    provider.value = task.provider;
-    updateModels();
-    if ([...model.options].some(option => option.value === task.model)) model.value = task.model;
-    if (!task.project || Object.hasOwn(options.projects, task.project)) project.value = task.project;
-    byId("permission").value = task.mode;
+    state.provider = task.provider;
+    const list = options.models[state.provider] || [];
+    state.model = list.includes(task.model) ? task.model : (list[0] || task.model);
+    if (!task.project || Object.hasOwn(options.projects, task.project)) {
+      state.project = task.project;
+    }
+    state.mode = task.mode || "read";
+    state.voice = (task.voice && options.voices.includes(task.voice)) ? task.voice : "";
+    if (typeof task.use_context === "boolean") state.useContext = task.use_context;
+    syncAllMenusAndLabels();
   }
+
+  byId("chatTitle").textContent = task.prompt.split("\n")[0].slice(0, 80) || "Conversation";
   chat.replaceChildren();
-  answer = approval = commandOutput = null;
-  addMessage(task.prompt, "user");
+  answerWrap = approval = commandOutput = null;
+  answerRaw = "";
+  addUserMessage(task.prompt);
   updateStatus(task.status);
   updateUndoControls(task);
+  renderTasks();
+
   const feed = new EventSource(`/api/tasks/${id}/events`);
   source = feed;
   feed.onmessage = event => { if (source === feed) handleEvent(event, id); };
-  feed.addEventListener("end", () => feed.close());
+  feed.addEventListener("end", () => {
+    flushAnswerRender();
+    feed.close();
+  });
   feed.onerror = () => {
-    if (source === feed && !terminal.has(task.status)) status.textContent = "Reconnecting…";
+    if (source === feed && !terminal.has(task.status)) statusEl.textContent = "Reconnecting…";
   };
 }
 
-async function refreshTasks() {
-  const tasks = await api("/api/tasks");
+function getBucketLabel(ts) {
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
+  const startOfYesterday = startOfToday - 86400;
+  const startOfWeek = startOfToday - 6 * 86400;
+  if (ts >= startOfToday) return "Today";
+  if (ts >= startOfYesterday) return "Yesterday";
+  if (ts >= startOfWeek) return "Previous 7 days";
+  return "Older";
+}
+
+function renderTasks() {
   const container = byId("savedTasks");
   container.replaceChildren();
+
   const groups = new Map();
-  for (const task of tasks) {
+  for (const task of allTasks) {
     if (!groups.has(task.conversation)) groups.set(task.conversation, []);
     groups.get(task.conversation).push(task);
   }
+
+  const query = searchQuery.trim().toLowerCase();
+  const buckets = new Map();
+
   for (const tasksInChat of groups.values()) {
-    const group = document.createElement("details");
-    group.open = tasksInChat[0].conversation === conversation;
-    const label = document.createElement("summary");
-    label.textContent = tasksInChat.at(-1).prompt.slice(0, 64);
-    group.append(label);
-    for (const task of tasksInChat) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "new-chat-btn";
-      button.textContent = `${task.prompt.slice(0, 48)} · ${statusLabel[task.status] || task.status}`;
-      button.addEventListener("click", () => run(() => openTask(task.id)));
-      group.append(button);
+    const latest = tasksInChat[0];
+    const first = tasksInChat.at(-1);
+    const matches = !query || tasksInChat.some(t =>
+      t.prompt.toLowerCase().includes(query) ||
+      projectName(t.project).toLowerCase().includes(query)
+    );
+    if (!matches) continue;
+
+    const bucket = getBucketLabel(latest.updated || latest.created || 0);
+    if (!buckets.has(bucket)) buckets.set(bucket, []);
+    buckets.get(bucket).push({ latest, first, tasks: tasksInChat });
+  }
+
+  if (!buckets.size) {
+    const empty = document.createElement("div");
+    empty.className = "history-empty";
+    empty.textContent = query ? "No matching conversations." : "No conversations yet.";
+    container.append(empty);
+    return;
+  }
+
+  for (const [bucketName, convs] of buckets.entries()) {
+    const groupEl = document.createElement("div");
+    groupEl.className = "history-group";
+
+    const heading = document.createElement("div");
+    heading.className = "history-group-title";
+    heading.textContent = bucketName;
+    groupEl.append(heading);
+
+    for (const conv of convs) {
+      const convId = conv.latest.conversation;
+      const isCurrentConv = convId === conversation;
+      const multi = conv.tasks.length > 1;
+      const isExpanded = expandedConvs.has(convId) || (isCurrentConv && multi) || Boolean(query);
+
+      const item = document.createElement("div");
+      item.className = "conv-item";
+
+      const rowWrap = document.createElement("div");
+      rowWrap.className = "conv-row-wrap";
+      if (isCurrentConv) rowWrap.classList.add("is-active");
+
+      const rowBtn = document.createElement("button");
+      rowBtn.type = "button";
+      rowBtn.className = "conv-row";
+
+      const titleLine = document.createElement("div");
+      titleLine.className = "conv-title-line";
+      const dot = document.createElement("span");
+      dot.className = `status-dot ${conv.latest.status}`;
+      dot.title = statusLabel[conv.latest.status] || conv.latest.status;
+
+      const title = document.createElement("span");
+      title.className = "conv-title";
+      title.textContent = conv.first.prompt.split("\n")[0].slice(0, 72);
+      titleLine.append(dot, title);
+
+      const meta = document.createElement("div");
+      meta.className = "conv-meta";
+      if (conv.latest.project) {
+        const proj = document.createElement("span");
+        proj.className = "conv-project-pill";
+        proj.textContent = projectName(conv.latest.project);
+        meta.append(proj);
+      }
+      const timeSpan = document.createElement("span");
+      timeSpan.textContent = relativeTime(conv.latest.updated || conv.latest.created);
+      meta.append(timeSpan);
+
+      rowBtn.append(titleLine, meta);
+      rowBtn.addEventListener("click", () => {
+        if (multi) expandedConvs.add(convId);
+        closeMobileSidebar();
+        run(() => openTask(conv.latest.id));
+      });
+      rowWrap.append(rowBtn);
+
+      let turnsContainer = null;
+      if (multi) {
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "conv-turns-toggle";
+        toggleBtn.setAttribute("aria-expanded", String(isExpanded));
+        toggleBtn.title = "Toggle conversation turns";
+        const count = document.createElement("span");
+        count.textContent = String(conv.tasks.length);
+        const arrow = createSvg("svg", {
+          width: "11",
+          height: "11",
+          viewBox: "0 0 24 24",
+          fill: "none",
+          stroke: "currentColor",
+          "stroke-width": "2.2",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+          "aria-hidden": "true",
+        }, [createSvg("path", { d: "m6 9 6 6 6-6" })]);
+        toggleBtn.append(count, arrow);
+
+        turnsContainer = document.createElement("div");
+        turnsContainer.className = "conv-turns";
+        turnsContainer.hidden = !isExpanded;
+
+        for (const t of [...conv.tasks].reverse()) {
+          const tBtn = document.createElement("button");
+          tBtn.type = "button";
+          tBtn.className = "turn-row";
+          if (t.id === taskId) tBtn.classList.add("is-active");
+
+          const tDot = document.createElement("span");
+          tDot.className = `status-dot ${t.status}`;
+          const tPrompt = document.createElement("span");
+          tPrompt.className = "turn-prompt";
+          tPrompt.textContent = t.prompt.split("\n")[0].slice(0, 60);
+          tBtn.append(tDot, tPrompt);
+          tBtn.addEventListener("click", () => {
+            closeMobileSidebar();
+            run(() => openTask(t.id));
+          });
+          turnsContainer.append(tBtn);
+        }
+
+        toggleBtn.addEventListener("click", event => {
+          event.stopPropagation();
+          if (expandedConvs.has(convId)) expandedConvs.delete(convId);
+          else expandedConvs.add(convId);
+          const open = expandedConvs.has(convId);
+          toggleBtn.setAttribute("aria-expanded", String(open));
+          turnsContainer.hidden = !open;
+        });
+
+        rowWrap.append(toggleBtn);
+      }
+
+      item.append(rowWrap);
+      if (turnsContainer) item.append(turnsContainer);
+      groupEl.append(item);
     }
-    container.append(group);
+
+    container.append(groupEl);
   }
 }
 
+async function refreshTasks() {
+  allTasks = await api("/api/tasks");
+  renderTasks();
+}
+
 async function run(fn) {
-  error.textContent = "";
+  errorEl.textContent = "";
   try {
     await fn();
   } catch (failure) {
-    error.textContent = failure.message;
+    errorEl.textContent = failure.message;
   }
 }
 
@@ -268,62 +1167,270 @@ async function submitTask(payload) {
   await refreshTasks();
 }
 
-async function send() {
-  const prompt = byId("msgInput").value.trim();
-  const file = imageUpload.files[0];
-  if (busy || (!prompt && !file)) return;
-  busy = true;
-  byId("sendBtn").disabled = true;
-  try {
-    if (file) {
-      const body = new FormData();
-      body.append("prompt", prompt);
-      body.append("file", file);
-      const response = await fetch("/upload_image", {method: "POST", body});
-      if (!response.ok) throw new Error("Image upload failed.");
-      addMessage(prompt || "Describe this image.", "user");
-      const result = addMessage("");
-      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-      while (true) {
-        const {done, value} = await reader.read();
-        if (done) break;
-        result.append(document.createTextNode(value));
-        scroll();
-      }
-      imageUpload.value = "";
-    } else {
-      const pending = sessionStorage.getItem(pendingSubmission);
-      await submitTask(pending ? JSON.parse(pending) : {
-        id: crypto.randomUUID(), conversation, prompt, provider: provider.value, model: model.value,
-        project: project.value, mode: byId("permission").value, voice: byId("voice").value,
-        use_context: byId("useContext").checked,
-      });
-    }
-    byId("msgInput").value = "";
-  } finally {
-    busy = false;
-    byId("sendBtn").disabled = false;
+function showEmptyChat() {
+  byId("chatTitle").textContent = "New chat";
+  chat.replaceChildren(byId("emptyChat").content.cloneNode(true));
+}
+
+function autoResizeInput() {
+  msgInput.style.height = "auto";
+  msgInput.style.height = `${Math.min(msgInput.scrollHeight, window.innerHeight * 0.28)}px`;
+}
+
+function setAttachedFile(file) {
+  if (attachmentUrl) {
+    URL.revokeObjectURL(attachmentUrl);
+    attachmentUrl = null;
+  }
+  attachedFile = file || null;
+  const preview = byId("attachment");
+  if (!attachedFile) {
+    imageUpload.value = "";
+    preview.hidden = true;
+    byId("attachmentName").textContent = "";
+    byId("attachmentMeta").textContent = "";
+    byId("attachmentThumb").removeAttribute("src");
+  } else {
+    attachmentUrl = URL.createObjectURL(attachedFile);
+    byId("attachmentThumb").src = attachmentUrl;
+    byId("attachmentName").textContent = attachedFile.name || "Pasted image";
+    byId("attachmentMeta").textContent = formatBytes(attachedFile.size);
+    preview.hidden = false;
+  }
+  syncSendStopButton();
+}
+
+async function cancelActiveWork() {
+  if (uploadAbort) {
+    uploadAbort.abort();
+    return;
+  }
+  if (taskId) {
+    await api(`/api/tasks/${taskId}/cancel`, {});
   }
 }
 
-composer.addEventListener("submit", event => {
-  event.preventDefault();
-  run(send);
-});
-byId("msgInput").addEventListener("keydown", event => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-    event.preventDefault();
-    composer.requestSubmit();
+async function send() {
+  const prompt = msgInput.value.trim();
+  const file = attachedFile;
+  if (busy || (!prompt && !file)) return;
+  busy = true;
+  syncSendStopButton();
+  try {
+    if (file) {
+      const controller = new AbortController();
+      uploadAbort = controller;
+      syncSendStopButton();
+
+      const body = new FormData();
+      body.append("prompt", prompt);
+      body.append("file", file);
+      const userPrompt = prompt || "Describe this image.";
+      byId("chatTitle").textContent = userPrompt.slice(0, 80);
+      addUserMessage(userPrompt);
+      msgInput.value = "";
+      autoResizeInput();
+      setAttachedFile(null);
+
+      const aiWrap = createAiMessage();
+      let raw = "";
+      try {
+        const response = await fetch("/upload_image", {
+          method: "POST",
+          body,
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Image upload failed.");
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          raw += value;
+          aiWrap.dataset.raw = raw;
+          aiWrap.querySelector(".msg-ai").replaceChildren(renderMarkdown(raw));
+          scrollToBottom();
+        }
+      } catch (err) {
+        if (err.name === "AbortError") {
+          addNotice("Image analysis stopped.", false);
+        } else {
+          throw err;
+        }
+      } finally {
+        uploadAbort = null;
+        syncSendStopButton();
+      }
+    } else {
+      const pending = sessionStorage.getItem(pendingSubmission);
+      if (!pending && !state.model) {
+        toggleMenu("modelPickerBtn", "modelMenu");
+        throw new Error("Choose a provider with an available model.");
+      }
+      await submitTask(pending ? JSON.parse(pending) : {
+        id: crypto.randomUUID(),
+        conversation,
+        prompt,
+        provider: state.provider,
+        model: state.model,
+        project: state.project,
+        mode: state.mode,
+        voice: state.voice,
+        use_context: state.useContext,
+      });
+      msgInput.value = "";
+      autoResizeInput();
+    }
+  } finally {
+    busy = false;
+    syncSendStopButton();
+  }
+}
+
+/* Sidebar Controls */
+function setDesktopCollapsed(collapsed) {
+  appLayout.classList.toggle("sidebar-collapsed", collapsed);
+  localStorage.setItem("voices-sidebar-collapsed", collapsed ? "1" : "0");
+}
+
+function closeMobileSidebar() {
+  appLayout.classList.remove("mobile-sidebar-open");
+  byId("sidebarBackdrop").hidden = true;
+}
+
+byId("toggleSidebar").addEventListener("click", () => {
+  if (window.matchMedia("(max-width: 768px)").matches) {
+    closeMobileSidebar();
+  } else {
+    setDesktopCollapsed(true);
   }
 });
-provider.addEventListener("change", updateModels);
+
+byId("openSidebar").addEventListener("click", () => {
+  if (window.matchMedia("(max-width: 768px)").matches) {
+    appLayout.classList.add("mobile-sidebar-open");
+    byId("sidebarBackdrop").hidden = false;
+  } else {
+    setDesktopCollapsed(false);
+  }
+});
+
+byId("sidebarBackdrop").addEventListener("click", closeMobileSidebar);
+
+if (localStorage.getItem("voices-sidebar-collapsed") === "1") {
+  appLayout.classList.add("sidebar-collapsed");
+}
+
+/* Event Bindings */
+composer.addEventListener("submit", event => {
+  event.preventDefault();
+  if (isTaskActive()) {
+    run(cancelActiveWork);
+    return;
+  }
+  run(send);
+});
+
+msgInput.addEventListener("input", () => {
+  autoResizeInput();
+  syncSendStopButton();
+});
+
+msgInput.addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!isTaskActive() && !sendBtn.disabled) {
+      composer.requestSubmit();
+    }
+  }
+});
+
+msgInput.addEventListener("paste", event => {
+  const item = [...(event.clipboardData?.items || [])].find(entry => entry.type.startsWith("image/"));
+  if (!item) return;
+  const file = item.getAsFile();
+  if (file) {
+    event.preventDefault();
+    setAttachedFile(file);
+  }
+});
+
+composerBox.addEventListener("dragover", event => {
+  if ([...(event.dataTransfer?.items || [])].some(item => item.type.startsWith("image/"))) {
+    event.preventDefault();
+    composerBox.classList.add("is-dragover");
+  }
+});
+
+composerBox.addEventListener("dragleave", () => {
+  composerBox.classList.remove("is-dragover");
+});
+
+composerBox.addEventListener("drop", event => {
+  composerBox.classList.remove("is-dragover");
+  const file = [...(event.dataTransfer?.files || [])].find(f => f.type.startsWith("image/"));
+  if (file) {
+    event.preventDefault();
+    setAttachedFile(file);
+  }
+});
+
+imageUpload.addEventListener("change", () => {
+  const file = imageUpload.files[0];
+  if (file) setAttachedFile(file);
+});
+
+byId("removeImage").addEventListener("click", () => {
+  setAttachedFile(null);
+  msgInput.focus();
+});
+
+for (const [btnId, menuId] of menuPairs) {
+  byId(btnId).addEventListener("click", event => {
+    event.stopPropagation();
+    toggleMenu(btnId, menuId);
+  });
+}
+
+document.addEventListener("click", event => {
+  if (!event.target.closest(".popover-anchor")) {
+    closeAllMenus();
+  }
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") {
+    closeAllMenus();
+    closeMobileSidebar();
+  }
+});
+
+byId("useContextBtn").addEventListener("click", () => {
+  state.useContext = !state.useContext;
+  syncToolbarLabels();
+});
+
 byId("refreshOptions").addEventListener("click", () => run(loadOptions));
-byId("stopTask").addEventListener("click", () => run(() => api(`/api/tasks/${taskId}/cancel`, {})));
+
+historySearch.addEventListener("input", () => {
+  searchQuery = historySearch.value;
+  clearSearch.hidden = !searchQuery;
+  renderTasks();
+});
+
+clearSearch.addEventListener("click", () => {
+  historySearch.value = "";
+  searchQuery = "";
+  clearSearch.hidden = true;
+  renderTasks();
+  historySearch.focus();
+});
+
 byId("continueTask").addEventListener("click", () => run(async () => {
   const id = taskId;
   await api(`/api/tasks/${id}/resume`, {});
   await openTask(id);
 }));
+
 byId("undoTask").addEventListener("click", () => run(async () => {
   const id = taskId;
   if (!window.confirm("Undo this task’s file tool changes? Files created by the task will be removed.")) return;
@@ -338,17 +1445,26 @@ byId("undoTask").addEventListener("click", () => run(async () => {
     button.disabled = false;
   }
 }));
+
 byId("newChat").addEventListener("click", () => {
   source?.close();
   source = null;
   taskId = null;
+  answerWrap = null;
+  answerRaw = "";
   conversation = crypto.randomUUID();
   sessionStorage.setItem("voices-conversation", conversation);
   sessionStorage.removeItem("voices-task");
-  chat.replaceChildren();
+  showEmptyChat();
   updateStatus("");
-  run(refreshTasks);
+  closeMobileSidebar();
+  renderTasks();
+  msgInput.focus();
 });
+
+/* Initial Boot */
+showEmptyChat();
+syncSendStopButton();
 run(async () => {
   await Promise.all([loadOptions(), refreshTasks()]);
   const pending = sessionStorage.getItem(pendingSubmission);
