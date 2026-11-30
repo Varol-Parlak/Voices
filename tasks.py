@@ -339,7 +339,7 @@ class Tasks:
                     try:
                         if root is None:
                             raise ValueError("Tools require a selected project.")
-                        validate(root, mode, name, args)
+                        args = validate(root, mode, name, args)
                         if name in APPROVED and "decision" not in action:
                             with self.transaction() as db:
                                 if self._row(db, task)["status"] == "cancelling":

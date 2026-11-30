@@ -16,6 +16,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+from tool_registry import Param, ToolSpec, normalize_object
+
 APP_DATA = Path(__file__).resolve().parent
 EXCLUDED = {".git", ".venv", "venv", "env", "node_modules", "__pycache__", "dist", "build",
             ".aws", ".ssh", ".codex", ".agents", ".next", ".pytest_cache", ".mypy_cache",
@@ -61,59 +63,48 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-SPECS = {
-    "list_files": ("List immediate files and directories.", {"path": "Relative directory. Use . for the root."}),
-    "read_file": ("Read a UTF-8 file with line numbers and its revision.", {"path": "Relative file path."}),
-    "edit_file": ("Replace one unique exact string. Use revision 'new' and empty old_text to create a file.", {
-        "path": "Relative file path.", "revision": "Revision returned by read_file, or new.",
-        "old_text": "Exact existing text, without line numbers.", "new_text": "Replacement text."}),
-    "delete_file": ("Request approval to delete a file.", {
-        "path": "Relative file path.", "revision": "Revision returned by read_file."}),
-    "run_command": ("Request approval to run a command in the selected project.", {"command": "Exact shell command."}),
-}
+PROJECT_MODES = frozenset({"read", "edit"})
+EDIT_MODE = frozenset({"edit"})
+FILE_PATH = Param("string", "Relative file path.")
+SPECS = {spec.name: spec for spec in (
+    ToolSpec("list_files", "List immediate files and directories.", {
+        "path": Param("string", "Relative directory. Use . for the root."),
+    }, PROJECT_MODES),
+    ToolSpec("read_file", "Read a UTF-8 file with line numbers and its revision.", {
+        "path": FILE_PATH, "start_line": Param("integer", "First line to return.",
+                                               required=False, minimum=1, default=1),
+    }, PROJECT_MODES),
+    ToolSpec("edit_file", "Replace one unique exact string. Use revision 'new' and empty old_text to create.", {
+        "path": FILE_PATH, "revision": Param("string", "Revision returned by read_file, or new."),
+        "old_text": Param("string", "Exact existing text, without line numbers."),
+        "new_text": Param("string", "Replacement text."),
+    }, EDIT_MODE, mutates_files=True),
+    ToolSpec("delete_file", "Request approval to delete a file.", {
+        "path": FILE_PATH, "revision": Param("string", "Revision returned by read_file."),
+    }, EDIT_MODE, mutates_files=True),
+    ToolSpec("run_command", "Request approval to run a command in the selected project.", {
+        "command": Param("string", "Exact shell command.", max_length=8000, min_length=1),
+    }, EDIT_MODE),
+)}
 APPROVED = {"delete_file", "run_command"}
 
 
 def schemas(mode):
-    names = tuple(SPECS) if mode == "edit" else ("list_files", "read_file")
-    result = [{
-        "name": name, "description": SPECS[name][0],
-        "parameters": {
-            "type": "object",
-            "properties": {key: {"type": "string", "description": description}
-                           for key, description in SPECS[name][1].items()},
-            "required": list(SPECS[name][1]),
-        },
-    } for name in names]
-    read = next(tool for tool in result if tool["name"] == "read_file")
-    read["parameters"]["properties"]["start_line"] = {
-        "type": "integer", "description": "First line to return. Defaults to 1."
-    }
-    return result
+    return [spec.schema() for spec in SPECS.values() if mode in spec.modes]
 
 
 def validate(root, mode, name, args):
-    allowed = {schema["name"] for schema in schemas(mode)}
-    if name not in allowed:
+    spec = SPECS.get(name)
+    if spec is None or mode not in spec.modes:
         raise ValueError("Tool is unavailable in this permission mode.")
-    required = SPECS[name][1].keys()
-    if not isinstance(args, dict) or not required <= args.keys():
-        raise ValueError("Invalid tool arguments.")
-    extras = args.keys() - required
-    if extras and (name != "read_file" or extras != {"start_line"}):
-        raise ValueError("Unexpected tool arguments.")
-    if "start_line" in extras and (type(args["start_line"]) is not int or args["start_line"] < 1):
-        raise ValueError("start_line must be a positive integer.")
-    if any(type(args[key]) is not str or "\x00" in args[key] for key in required):
-        raise ValueError("Tool arguments must be text without null characters.")
-    if name == "run_command" and (not args["command"].strip() or len(args["command"]) > 8000):
-        raise ValueError("Invalid command length.")
-    if "path" in args:
-        resolve_path(root, args["path"])
+    normalized = normalize_object(spec.params, args)
+    if "path" in normalized:
+        resolve_path(root, normalized["path"])
+    return normalized
 
 
 def execute(root, mode, name, args, approved, emit, checkpoint, output_limit):
-    validate(root, mode, name, args)
+    args = validate(root, mode, name, args)
     if name in APPROVED and not approved:
         raise ValueError("This action requires approval.")
     checkpoint()
