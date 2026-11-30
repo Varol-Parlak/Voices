@@ -16,6 +16,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+from git_tools import git_result
+from search_tools import glob_result, grep_result
 from tool_registry import Param, ToolSpec, normalize_object
 
 APP_DATA = Path(__file__).resolve().parent
@@ -30,7 +32,7 @@ def visible(path):
     return not any(
         part.casefold() in EXCLUDED or part.casefold().startswith(".env")
         or part.casefold().endswith((".pem", ".key", ".pfx", ".p12"))
-        or part.casefold() in {"credentials.json", "secrets.json", "secrets.yaml"}
+        or part.casefold() == "credentials.json" or part.casefold().startswith("secrets.")
         for part in path.parts
     )
 
@@ -73,6 +75,38 @@ SPECS = {spec.name: spec for spec in (
     ToolSpec("read_file", "Read a UTF-8 file with line numbers and its revision.", {
         "path": FILE_PATH, "start_line": Param("integer", "First line to return.",
                                                required=False, minimum=1, default=1),
+        "limit": Param("integer", "Maximum lines to return.", required=False, minimum=1,
+                       maximum=2000, default=2000),
+    }, PROJECT_MODES),
+    ToolSpec("glob", "Find files matching a project-relative glob.", {
+        "pattern": Param("string", "Glob such as **/*.py.", max_length=1000, min_length=1),
+        "path": Param("string", "Relative search base.", required=False, default="."),
+    }, PROJECT_MODES),
+    ToolSpec("grep", "Search UTF-8 project files for a regular expression.", {
+        "pattern": Param("string", "Python regular expression.", max_length=1000),
+        "path": Param("string", "Relative search base.", required=False, default="."),
+        "glob": Param("string", "Optional glob filter.", required=False, max_length=1000),
+        "output_mode": Param("string", "Result format.", required=False, default="files_with_matches",
+                             enum=("files_with_matches", "content", "count")),
+        "case_insensitive": Param("boolean", "Ignore case.", required=False, default=False),
+        "context_lines": Param("integer", "Surrounding lines in content mode.", required=False,
+                               default=0, minimum=0, maximum=10),
+        "multiline": Param("boolean", "Allow matches across lines.", required=False, default=False),
+        "head_limit": Param("integer", "Maximum entries.", required=False, default=100, minimum=1, maximum=500),
+        "offset": Param("integer", "Number of matching entries to skip.", required=False, default=0, minimum=0),
+    }, PROJECT_MODES),
+    ToolSpec("git_status", "Read Git status for visible project paths.", {}, PROJECT_MODES),
+    ToolSpec("git_diff", "Read the staged or unstaged patch.", {
+        "path": Param("string", "Optional relative path.", required=False),
+        "staged": Param("boolean", "Read staged changes.", required=False, default=False),
+    }, PROJECT_MODES),
+    ToolSpec("git_log", "Read recent Git commit subjects.", {
+        "path": Param("string", "Optional relative path.", required=False),
+        "max_count": Param("integer", "Number of commits.", required=False, default=10, minimum=1, maximum=100),
+    }, PROJECT_MODES),
+    ToolSpec("git_show", "Read a commit patch for visible project paths.", {
+        "path": Param("string", "Optional relative path.", required=False),
+        "ref": Param("string", "Commit ref such as HEAD.", min_length=1, max_length=100),
     }, PROJECT_MODES),
     ToolSpec("edit_file", "Replace one unique exact string. Use revision 'new' and empty old_text to create.", {
         "path": FILE_PATH, "revision": Param("string", "Revision returned by read_file, or new."),
@@ -110,27 +144,55 @@ def execute(root, mode, name, args, approved, emit, checkpoint, output_limit):
     checkpoint()
     if name == "run_command":
         return run_command(root, args["command"], emit, checkpoint, output_limit)
+    if name.startswith("git_"):
+        return git_result(root, name, args, checkpoint, output_limit)
     path = resolve_path(root, args["path"])
+    if name == "glob":
+        return glob_result(root, path, args["pattern"], checkpoint)
+    if name == "grep":
+        return grep_result(root, path, args, checkpoint, output_limit)
     if name == "list_files":
         entries = []
         for entry in path.iterdir():
+            checkpoint()
             try:
                 resolve_path(root, str(entry.relative_to(root)))
             except (ValueError, OSError):
                 continue
-            entries.append(entry.name + ("/" if entry.is_dir() else ""))
             if len(entries) == 300:
-                break
-        return {"entries": sorted(entries)}
+                return {"entries": sorted(entries), "truncated": True}
+            entries.append(entry.name + ("/" if entry.is_dir() else ""))
+        return {"entries": sorted(entries), "truncated": False}
     if name == "read_file":
-        data = read_bytes(path)
-        # Universal newlines make the tool output consistent with edit_file.
-        lines = data.decode("utf-8").replace("\r\n", "\n").splitlines()
-        start = args.get("start_line", 1)
-        numbered = "\n".join(f"{i}: {line}" for i, line in enumerate(lines[start - 1:], start))
-        return {"path": path.relative_to(root).as_posix(), "revision": digest(data),
-                "text": numbered[:output_limit], "truncated": len(numbered) > output_limit}
+        return read_file(root, path, args, output_limit)
     return change_file(root, path, name, args)
+
+
+def read_file(root, path, args, output_limit):
+    data = read_bytes(path)
+    if b"\0" in data:
+        raise ValueError("Cannot read a binary file.")
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        raise ValueError("File is not valid UTF-8.") from None
+    start = args["start_line"]
+    numbered = []
+    used = 0
+    for index, line in enumerate(lines[start - 1:start - 1 + args["limit"]], start):
+        line = line if len(line) <= 2000 else line[:1985] + " […]"
+        entry = f"{index}: {line}"
+        if used + len(entry) + bool(numbered) > output_limit:
+            if not numbered:
+                raise ValueError("The tool output budget is too small for this line.")
+            break
+        used += len(entry) + bool(numbered)
+        numbered.append(entry)
+    end = min(len(lines), start + len(numbered) - 1)
+    truncated = end < len(lines)
+    return {"path": path.relative_to(root).as_posix(), "revision": digest(data),
+            "text": "\n".join(numbered), "start_line": start, "end_line": end,
+            "total_lines": len(lines), "truncated": truncated, "next_start_line": end + 1 if truncated else None}
 
 
 def change_file(root, path, name, args):
