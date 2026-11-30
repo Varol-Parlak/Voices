@@ -44,15 +44,16 @@ def model_catalog():
 
 
 def request_turn(provider, model, system, messages, tools, emit, checkpoint, max_output, *, flex=False,
-                 num_ctx=16384, thinking=None):
+                 num_ctx=16384, thinking=None, seed=None):
     if provider == "gemini":
-        return _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, flex=flex, thinking=thinking)
+        return _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, flex=flex,
+                            thinking=thinking, seed=seed)
     if provider == "ollama":
-        return _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, num_ctx=num_ctx)
+        return _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, num_ctx=num_ctx, seed=seed)
     raise ValueError("Unknown model provider.")
 
 
-def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *, num_ctx=16384):
+def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *, num_ctx=16384, seed=None):
     client = ollama.Client(host=OLLAMA_URL, timeout=90)
     try:
         metadata = client.show(model)
@@ -63,7 +64,8 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *
         stream = client.chat(
             model=model, messages=[{"role": "system", "content": system}, *messages],
             tools=[{"type": "function", "function": tool} for tool in tools] or None,
-            stream=True, options={"num_predict": max_output, "num_ctx": num_ctx},
+            stream=True, options={"num_predict": max_output, "num_ctx": num_ctx,
+                                  **({"seed": seed} if seed is not None else {})},
         )
         text = []
         thinking = []
@@ -97,7 +99,7 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *
     return ModelTurn(message, [call["function"] for call in calls], usage, truncated)
 
 
-def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *, flex, thinking=None):
+def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *, flex, thinking=None, seed=None):
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise ValueError("Set GEMINI_API_KEY on the server to use Gemini.")
@@ -124,6 +126,7 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *
         system_instruction=system, max_output_tokens=max_output,
         tools=[types.Tool(function_declarations=declarations)] if declarations else None,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        **({"seed": seed} if seed is not None else {}),
         **flex_options,
     )
     contents = [types.Content.model_validate(item) for item in messages]
@@ -250,9 +253,9 @@ def normalized_usage(data, fields):
         value = getattr(data, field, None)
         if type(value) is int and value >= 0:
             values[key] = value
-    for key in ("input", "output", "thoughts", "cached"):
-        values.setdefault(key, 0)
-    values.setdefault("total", values["input"] + values["output"] + values["thoughts"])
+    components = {"input", "output"} | ({"thoughts"} if "thoughts" in fields else set())
+    if components <= values.keys():
+        values.setdefault("total", sum(values[key] for key in components))
     return values
 
 

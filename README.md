@@ -74,6 +74,36 @@ node --check templates/scripts.js
 The suite uses mocked model responses and does not consume Gemini credits. The HTTP smoke test exercises real Git and test commands against a temporary fixture. It uses an ephemeral
 loopback port when available and Flask's HTTP test client in restricted environments.
 
+## Run from the terminal
+
+```powershell
+python voices_cli.py run --project C:\Code\my-project --provider ollama --model llama3.1:8b --mode edit --prompt "Fix the failing test" --max-total-tokens 20000 --json result.json
+```
+
+The CLI uses the web task engine with a private temporary database and permission store per invocation. You can give it an existing folder directly. Use `--tier flex` with Gemini when the model supports it. Use `--no-context` to skip optional indexed context for a registered project. Logs go to stderr, the final answer goes to stdout, and `--json` saves the outcome, usage and events. Treat that file as local task history because events can contain project excerpts and command output.
+
+The CLI rejects actions that require approval. For a command you trust, pass a whole-token prefix such as `--auto-approve-prefix "python -m unittest"`. The grant applies to that invocation, respects saved project deny rules, and cannot approve the file deletion tool or recognized deleting commands. Test modules and other granted programs run with your local account. Exit codes are `0` for a completed task, `1` for a task failure, `2` for invalid arguments or output errors, `3` for a task interrupted by its limits, and `130` for cancellation.
+
+## Replay and compare evals
+
+```powershell
+python -m evals.run --output offline-a.json
+python -m evals.run --output offline-b.json
+python -m evals.compare offline-a.json offline-b.json
+```
+
+Use `--list` to list cases, pass `--case NAME` for each case to run, and set `--repeats` to repeat them on fresh fixtures. The default scripted provider exercises real task tools and the trusted verifier offline. Reports record the verifier outcome separately from task completion, along with case revision, task rounds, tool counts, latency and usage. A token category is `null` if any model turn omitted it. A dirty harness revision carries a `+dirty` suffix. Comparison pairs repeats with the same fixture revision and marks missing pairs and incompatible verifier modes.
+
+Run a capped live eval only when you want model-quality measurements.
+
+```powershell
+python -m evals.run --case boundary-bug --provider ollama --model llama3.1:8b --max-total-tokens 10000 --timeout 120 --yes --output live.json
+```
+
+Gemini runs require your configured model and credentials. Set `--tier flex` or `--seed` when supported by your provider and model. The run prints the configured token exposure before inference. A provider turn can overshoot the cap, and missing usage cannot be counted. The task has a wall-clock limit per fixture. Use `--trust-project-code` to enable behavioral oracles and the live test–fix–retest case. This runs edited fixture code with local account permissions, a scrubbed environment, and a separate verifier working directory. The default live verifier inspects file contents and Python structure without executing edited code, so a different but equivalent implementation may need the behavioral oracle. Offline replay runs the bundled retest fixture with its exact test command.
+
+Eval exit codes are `0` when all tasks pass verification, `1` for any failed or inconclusive case, `2` for invalid arguments or output errors, and `130` for cancellation. Completed case records are saved after each run.
+
 ## Manual Gemini smoke test
 
 Run this from the Voices checkout after setting up Python and configuring a Gemini model in `.env`.

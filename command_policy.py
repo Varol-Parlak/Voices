@@ -109,6 +109,27 @@ def working_directory_command(command, windows=None):
     return command.strip() == ("cd" if windows else "pwd")
 
 
+def invocation_grant(prefix):
+    rule = suggest_rule(prefix)
+    argv = tokenize(prefix)
+    if not rule or not headless_command(prefix):
+        raise ValueError("Use a simple, non-deleting command prefix with its subcommand or script.")
+    return {"type": "prefix", "argv": argv}
+
+
+def headless_command(command):
+    argv = tokenize(command)
+    if not argv or suggest_rule(command) is None:
+        return False
+    name, *args = (token.casefold() for token in argv)
+    if name in {"unlink", "shred", "remove-item", "ri", "clear-content", "format", "robocopy", "rsync",
+                "find", "findstr.exe", "xargs", "env", "busybox", "make", "ninja"}:
+        return False
+    if name == "git":
+        return bool(args and args[0] in {"status", "log", "diff", "show", "rev-parse"})
+    return "deletes files" not in risk_flags(command)
+
+
 def label(rule):
     return " ".join(shlex.quote(value) for value in rule["argv"])
 
@@ -139,7 +160,7 @@ class Permissions:
     def __init__(self, path):
         self.path = Path(path)
 
-    def _load(self):
+    def _load(self, *, recover=True):
         try:
             with self.path.open("r", encoding="utf-8") as stream:
                 data = json.load(stream)
@@ -150,6 +171,8 @@ class Permissions:
         except FileNotFoundError:
             pass
         except (UnicodeError, ValueError):
+            if not recover:
+                raise ValueError("The saved command rules are malformed. Repair them before granting a prefix.")
             try:
                 os.replace(self.path, self.path.with_suffix(".json.bak"))
             except FileNotFoundError:
@@ -182,6 +205,9 @@ class Permissions:
     def rules(self, project):
         with RULE_LOCK:
             return self._rules(self._load(), self._key(project))
+
+    def read_denials(self, project):
+        return self._rules(self._load(recover=False), self._key(project))["deny"]
 
     def add(self, project, rule):
         with RULE_LOCK:

@@ -26,10 +26,14 @@ def scrub_environment():
             and (key.upper() in ENV_NAMES or key.upper().startswith(ENV_PREFIXES) or key.upper() in extra)}
 
 
-def bounded_process(argv, *, env, limit, checkpoint, timeout=15, stdin=subprocess.DEVNULL):
+class ProcessTimeout(ValueError):
+    pass
+
+
+def bounded_process(argv, *, env, limit, checkpoint, timeout=15, stdin=subprocess.DEVNULL, cwd=None):
     """Read a bounded prefix, killing the process on overflow, timeout or cancellation."""
     with subprocess.Popen(argv, shell=False, stdin=stdin, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env=env) as process:
+                          stderr=subprocess.DEVNULL, env=env, cwd=cwd) as process:
         chunks = queue.Queue(maxsize=4)
         stopped = threading.Event()
 
@@ -56,7 +60,7 @@ def bounded_process(argv, *, env, limit, checkpoint, timeout=15, stdin=subproces
                 checkpoint()
                 remaining = end - time.monotonic()
                 if remaining <= 0:
-                    raise ValueError("The read-only program exceeded its time limit.")
+                    raise ProcessTimeout("The program exceeded its time limit.")
                 try:
                     chunk = chunks.get(timeout=min(0.1, remaining))
                 except queue.Empty:

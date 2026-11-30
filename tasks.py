@@ -6,9 +6,10 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
-from command_policy import Permissions, evaluate, label, risk_flags, suggest_rule
+from command_policy import Permissions, evaluate, headless_command, label, risk_flags, suggest_rule
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, user_message
 from task_runtime import charged, check_repetition, check_token_limit, model_output
@@ -31,10 +32,11 @@ class Cancelled(Exception):
 
 
 class Tasks:
-    def __init__(self, database, permissions=None):
+    def __init__(self, database, permissions=None, *, model_request=None):
         self.database = Path(database)
         self.permissions = Permissions(permissions or APP_DATA / "memory" / "permissions.json")
         self.file_lock = threading.Lock()
+        self.model_request = model_request
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with self.transaction() as db:
             db.executescript("""
@@ -118,6 +120,7 @@ class Tasks:
         result["use_context"] = bool(data.get("use_context", True))
         result["flex"] = data.get("flex", False)
         result["usage"] = data.get("usage", {})
+        result["rounds"] = data.get("round", 0)
         result["plan"] = data.get("plan", [])
         if row["status"] == "waiting":
             result["approval"] = data["pending"][0]
@@ -128,6 +131,10 @@ class Tasks:
     def get(self, task):
         with self.transaction(write=False) as db:
             return self._summary(self._row(db, task))
+
+    def answer(self, task):
+        with self.transaction(write=False) as db:
+            return json.loads(self._row(db, task)["data"]).get("answer", "")
 
     def list(self):
         with self.transaction(write=False) as db:
@@ -325,7 +332,13 @@ class Tasks:
     def _apply_policy(self, data, root, name, args, action):
         command = args.get("command", "")
         rules = self.permissions.rules(root) if name == "run_command" else {}
-        decision, reason = evaluate(name, command, rules, data.get("grants", []))
+        grants = data.get("grants", [])
+        if data.get("headless"):
+            rules = {"deny": data.get("denials", [])}
+            exact = data.get("exact_command")
+            if not headless_command(command) or (exact is not None and command != exact):
+                grants = []
+        decision, reason = evaluate(name, command, rules, grants)
         if decision == "allow":
             action.update(decision=True, auto={"reason": reason})
         elif decision == "deny":
@@ -340,6 +353,8 @@ class Tasks:
         provider, model = data["provider"], data["model"]
         input_limit, output_limit, _ = model_limits(provider, model)
         limits = Limits.load(provider, input_limit, output_limit)
+        if data.get("max_total_tokens") is not None:
+            limits = replace(limits, total=data["max_total_tokens"])
         remaining = data.get("remaining_seconds", limits.seconds)
         end = time.monotonic() + remaining
         previous_elapsed = data.get("elapsed", 0)
@@ -378,12 +393,16 @@ class Tasks:
             kwargs = {"thinking": limits.thinking} if limits.thinking is not None else {}
             if provider == "ollama":
                 kwargs["num_ctx"] = limits.ollama_ctx
+            if data.get("seed") is not None:
+                kwargs["seed"] = data["seed"]
             checkpoint()
             started = time.monotonic()
             try:
-                return request_turn(provider, model, system, messages, tools, callback,
-                                    check_cancelled if flex else checkpoint, limits.output,
-                                    **({"flex": True} if flex else {}), **kwargs)
+                return (self.model_request or request_turn)(
+                    provider, model, system, messages, tools, callback,
+                    check_cancelled if flex else checkpoint, limits.output,
+                    **({"flex": True} if flex else {}), **kwargs,
+                )
             finally:
                 if flex:
                     end += time.monotonic() - started

@@ -13,18 +13,14 @@ from flask import Flask, Response, jsonify, request
 from project_registry import configured_folders, register_project
 from prompts import build_system_prompt
 from providers import model_catalog
+from task_request import prepare_task, voice_options
 from tasks import TERMINAL, Tasks
 
 BASE_DIR = Path(__file__).resolve().parent
-PROFILES = BASE_DIR / "profiles"
 
 
 def project_options():
     return configured_folders()
-
-
-def voice_options():
-    return {path.stem.removeprefix("p_"): path for path in PROFILES.glob("p_*.md")}
 
 
 def create_app(database=None, *, permissions=None):
@@ -86,51 +82,9 @@ def create_app(database=None, *, permissions=None):
             raise ValueError("Send task options as an object.")
         task = str(UUID(str(data.get("id", ""))))
         conversation = str(UUID(str(data.get("conversation", ""))))
-        provider, model = data.get("provider"), data.get("model")
-        mode, project, prompt = data.get("mode"), data.get("project"), data.get("prompt")
-        if provider not in ("ollama", "gemini") or not isinstance(model, str) or not 0 < len(model) < 200:
-            raise ValueError("Select a valid provider and model.")
-        if provider == "gemini" and not os.getenv("GEMINI_API_KEY"):
-            raise ValueError("Set GEMINI_API_KEY in the backend environment.")
-        if provider == "gemini" and model not in model_catalog()["gemini"]:
-            raise ValueError("Select a model configured in VOICES_GEMINI_MODELS.")
-        flex = data.get("flex", False)
-        if type(flex) is not bool:
-            raise ValueError("Flex must be a boolean.")
-        if mode not in ("read", "edit") or type(project) is not str:
-            raise ValueError("Select a permission mode and project.")
-        selected = project_options() if project else {}
-        if (project and project not in selected) or (mode == "edit" and not project):
-            raise ValueError("Select a configured project folder.")
-        if type(prompt) is not str or not prompt.strip() or len(prompt) > 12000:
-            raise ValueError("Enter a task of at most 12000 characters.")
-
-        voice = data.get("voice") if isinstance(data.get("voice"), str) else None
-        goal = selected.get(project)
-        use_context = data.get("use_context") is True
-
-        def system_for_task():
-            persona, profile = "", ""
-            voice_file = voice_options().get(voice)
-            if voice_file:
-                try:
-                    with voice_file.open(encoding="utf-8") as stream:
-                        persona = stream.read(2500)
-                except (OSError, UnicodeError):
-                    pass
-            if goal and use_context:
-                from context import get_goal_profile, load_goals
-                try:
-                    profile = get_goal_profile(goal, load_goals())
-                except (OSError, ValueError):
-                    pass
-            return build_system_prompt(root=project or None, mode=mode, provider=provider, model=model,
-                                       profile=profile, persona=persona)
-
-        config = {"provider": provider, "model": model, "mode": mode, "project": project,
-                  "flex": provider == "gemini" and flex, "goal": goal, "voice": voice,
-                  "prompt": prompt, "use_context": use_context}
-        return jsonify(tasks.create(task, conversation, config, build_system=system_for_task)), 202
+        config, system = prepare_task(data, projects=project_options, models=model_catalog,
+                                      voices=voice_options, build_prompt=build_system_prompt)
+        return jsonify(tasks.create(task, conversation, config, build_system=system)), 202
 
     @app.get("/api/permissions")
     def permission_list():

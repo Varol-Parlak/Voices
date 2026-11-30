@@ -43,7 +43,7 @@ class RuntimeTests(unittest.TestCase):
         with patch("ollama.Client", return_value=client):
             turn = request_turn("ollama", "model", "system", [], [], lambda *_: None, lambda: None, 4096, num_ctx=8192)
         self.assertTrue(turn.truncated)
-        self.assertEqual(turn.usage, {"input": 123, "output": 22, "cached": 0, "thoughts": 0, "total": 145})
+        self.assertEqual(turn.usage, {"input": 123, "output": 22, "total": 145})
         self.assertEqual(client.chat.call_args.kwargs["options"], {"num_ctx": 8192, "num_predict": 4096})
 
     def test_gemini_usage_truncated_complete_and_partial_calls(self):
