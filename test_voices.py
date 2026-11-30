@@ -309,7 +309,9 @@ class VoicesTests(unittest.TestCase):
     def test_context_budget_trims_prior_exchanges_before_the_active_tool_cycle(self):
         conversation = str(uuid.uuid4())
         call = {"name": "read_file", "arguments": {"path": "sample.txt"}}
-        with patch("tasks.request_turn", side_effect=[self.turn(), self.turn([call]), self.turn()]) as model:
+        with patch("tasks.request_turn", side_effect=[self.turn(), self.turn([call]), self.turn()]) as model, patch(
+            "server.build_system_prompt", return_value="system"
+        ):
             self.wait_for(self.start(conversation=conversation, prompt="prior " * 200), "completed")
             with patch.dict("os.environ", {"VOICES_MAX_CONTEXT_CHARS": "800"}):
                 self.wait_for(self.start(conversation=conversation), "completed")

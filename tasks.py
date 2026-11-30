@@ -88,9 +88,11 @@ class Tasks:
         db.execute("UPDATE tasks SET data = ?, updated = ? WHERE id = ?",
                    (json.dumps(data), time.time(), task))
 
-    def _persist(self, task, data, kind=None, payload=None):
+    def _persist(self, task, data, kind=None, payload=None, *, extra_events=()):
         with self.transaction() as db:
             self._save(db, task, data)
+            for extra_kind, extra_payload in extra_events:
+                self._event(db, task, extra_kind, extra_payload)
             if kind:
                 self._event(db, task, kind, payload)
 
@@ -116,6 +118,7 @@ class Tasks:
         result["use_context"] = bool(data.get("use_context", True))
         result["flex"] = data.get("flex", False)
         result["usage"] = data.get("usage", {})
+        result["plan"] = data.get("plan", [])
         if row["status"] == "waiting":
             result["approval"] = data["pending"][0]
         result["undo_available"] = row["status"] in TERMINAL and bool(data.get("undo_files"))
@@ -130,7 +133,7 @@ class Tasks:
         with self.transaction(write=False) as db:
             return [self._summary(row) for row in db.execute("SELECT * FROM tasks ORDER BY created DESC")]
 
-    def create(self, task, conversation, config):
+    def create(self, task, conversation, config, *, build_system=None):
         with self.transaction() as db:
             old = db.execute("SELECT * FROM tasks WHERE id = ?", (task,)).fetchone()
             if old:
@@ -141,6 +144,8 @@ class Tasks:
                         or any(saved.get(key) != config.get(key) for key in keys)):
                     raise ValueError("This task ID already belongs to another request.")
                 return summary
+            if build_system is not None:
+                config = {**config, "system": build_system()}
             rows = db.execute(
                 "SELECT data FROM tasks WHERE conversation = ? AND status = 'completed' ORDER BY created DESC LIMIT 8",
                 (conversation,),
@@ -354,14 +359,11 @@ class Tasks:
         mode = data["mode"]
         available = schemas(mode) if root else []
         if root and data.get("use_context") and not data.get("context_loaded"):
-            from context import get_goal_profile, get_relevant_chunks, load_goals
+            from context import get_relevant_chunks
 
             try:
-                goal = data["goal"]
-                profile = get_goal_profile(goal, load_goals())[:2400] if goal else ""
+                goal = data.get("goal")
                 excerpts = get_relevant_chunks([str(root)], data["prompt"], goal_id=goal or "")
-                if profile:
-                    data["system"] += "\n\nProject profile:\n" + profile
                 if excerpts:
                     data["system"] += (
                         "\n\nIndexed excerpts (search hints). Verify relevant code in the current file "
@@ -441,6 +443,10 @@ class Tasks:
                                                  emit, checkpoint, limits.tool_chars, reads=data["reads"])
                     except (ValueError, OSError) as exc:
                         result = {"error": str(exc)}
+                extra_events = ()
+                if name == "update_plan" and result.get("ok"):
+                    data["plan"] = args["plan"]
+                    extra_events = (("plan", args),)
                 repeated = check_repetition(data, name, args, result)
                 if result.get("changed") and result["changed"] not in data["changed"]:
                     data["changed"].append(result["changed"])
@@ -449,7 +455,8 @@ class Tasks:
                 if action["id"] in legacy_actions:
                     legacy_actions.remove(action["id"])
                     data["legacy_revision_actions"] = sorted(legacy_actions)
-                self._persist(task, data, "tool_result", {"name": name, "id": action["id"], **result})
+                self._persist(task, data, "tool_result", {"name": name, "id": action["id"], **result},
+                              extra_events=extra_events)
                 if repeated:
                     raise ValueError(f"The model repeated {name} six times with identical results.")
                 checkpoint()

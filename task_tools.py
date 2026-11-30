@@ -130,6 +130,14 @@ SPECS = {spec.name: spec for spec in (
     ToolSpec("delete_file", "Request approval to delete a file.", {
         "path": FILE_PATH, "revision": LEGACY_REVISION,
     }, EDIT_MODE, mutates_files=True),
+    ToolSpec("update_plan", "Set the current task plan. Keep at most one step in progress.", {
+        "plan": Param("array", "Full task plan in execution order.", minimum=1, maximum=20,
+                      items=Param("object", "Plan step.", items={
+                          "step": Param("string", "Action to take.", min_length=1, max_length=200),
+                          "status": Param("string", "Step status.", enum=("pending", "in_progress", "completed")),
+                      })),
+        "explanation": Param("string", "Optional reason for the update.", required=False, max_length=1000),
+    }, PROJECT_MODES),
     # Read mode stays shell-free because there is no OS sandbox.
     ToolSpec("run_command", "Request approval to run a command in the selected project.", {
         "command": Param("string", "Exact shell command.", max_length=8000, min_length=1),
@@ -147,6 +155,8 @@ def validate(root, mode, name, args):
     if spec is None or mode not in spec.modes:
         raise ValueError("Tool is unavailable in this permission mode.")
     normalized = normalize_object(spec.params, args)
+    if name == "update_plan" and sum(item["status"] == "in_progress" for item in normalized["plan"]) > 1:
+        raise ValueError("At most one plan step may be in_progress.")
     if "path" in normalized:
         resolve_path(root, normalized["path"])
     return normalized
@@ -159,6 +169,8 @@ def execute(root, mode, name, args, approved, emit, checkpoint, output_limit, re
     checkpoint()
     if name == "run_command":
         return run_command(root, args["command"], emit, checkpoint, output_limit)
+    if name == "update_plan":
+        return {"ok": True}
     if name.startswith("git_"):
         return git_result(root, name, args, checkpoint, output_limit)
     path = resolve_path(root, args["path"])
