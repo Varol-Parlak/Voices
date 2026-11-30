@@ -470,6 +470,10 @@ class Tasks:
                                   **{key: result[key] for key in ("exit_code", "changed", "start_line", "end_line", "next_start_line",
                                                         "total_lines", "next_offset", "count") if key in result}}
                     results.append(result)
+                if data.pop("partial_call_warning", False):
+                    results[-1] = {**results[-1], "partial_call": (
+                        "Another tool call was cut off. Retry that call with smaller arguments or edits."
+                    )}
                 data["messages"].extend(tool_messages(
                     provider, [item["call"] for item in finished], results,
                 ))
@@ -490,6 +494,8 @@ class Tasks:
                 return "completed"
             if not available:
                 raise ValueError("Tools require a selected project.")
+            if turn.partial_call:
+                data["partial_call_warning"] = True
             data["pending"] = [{"id": uuid.uuid4().hex, "call": call, "directory": str(root)}
                                for call in turn.calls]
             self._persist(task, data, "tool_requests", {"actions": data["pending"]})

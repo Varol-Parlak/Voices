@@ -93,6 +93,13 @@
           </div>
         </div>
 
+        <div id="taskUsage" class="task-usage" hidden>
+          <span id="usageTotals"></span>
+          <label class="context-usage">Context <meter id="contextMeter" min="0" max="1" value="0"></meter>
+            <span id="contextQuantity"></span>
+          </label>
+        </div>
+
         <p id="error" class="error-banner" role="alert"></p>
 
         <div class="composer-shell">
@@ -128,6 +135,7 @@
             </div>
 
             <div class="context-bar-right">
+              <button class="ctx-btn" type="button" id="commandRulesBtn" aria-haspopup="dialog" hidden>Command rules</button>
               <button class="ctx-btn ctx-toggle" type="button" id="useContextBtn" aria-pressed="true" title="Toggle project index retrieval">
                 <svg class="ctx-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
@@ -224,6 +232,16 @@
     </section>
   </main>
 </div>
+
+<dialog class="command-rules-dialog" id="commandRulesDialog" aria-labelledby="commandRulesTitle">
+  <form method="dialog" class="command-rules-header">
+    <h2 id="commandRulesTitle">Command rules</h2>
+    <button class="action-pill-btn" type="submit">Close</button>
+  </form>
+  <p id="commandRulesProject"></p>
+  <ul id="commandRulesList"></ul>
+  <p id="commandRulesError" role="alert"></p>
+</dialog>
 
 <template id="emptyChat">
   <div class="welcome-hero">

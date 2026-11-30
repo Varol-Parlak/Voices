@@ -38,6 +38,7 @@ def git(root, args, checkpoint, limit=GIT_OUTPUT):
              r"^filter\..+\.(clean|process|required)$"], env=env, limit=32_768, checkpoint=checkpoint,
         )
         if capped or code not in (0, 1):
+            git_top(root, checkpoint)
             raise ValueError("Git could not safely inspect repository filter configuration.")
         drivers = {name.rsplit(".", 1)[0] for name in paths_from_git(names)}
         for driver in sorted(drivers):
@@ -50,8 +51,9 @@ def git(root, args, checkpoint, limit=GIT_OUTPUT):
         env=env, limit=limit, checkpoint=checkpoint,
     )
     if code:
-        if b"not a git repository" in data:
+        if args == ["rev-parse", "--show-toplevel"]:
             raise ValueError("The selected folder is not in a Git work tree.")
+        git_top(root, checkpoint)
         raise ValueError("Git could not complete the read-only request. Check the repository or ref.")
     return data, truncated
 

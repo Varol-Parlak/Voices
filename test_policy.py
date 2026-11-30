@@ -12,7 +12,7 @@ from command_policy import Permissions, evaluate, risk_flags, suggest_rule, toke
 from process_tools import scrub_environment
 from providers import ModelTurn
 from server import create_app
-from task_tools import APP_DATA, validate
+from task_tools import APP_DATA, execute, validate
 
 
 class PolicyTests(unittest.TestCase):
@@ -29,6 +29,11 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(evaluate("run_command", "cd", windows=True)[0], "allow")
         self.assertEqual(evaluate("run_command", "pwd", windows=False)[0], "allow")
         self.assertEqual(evaluate("delete_file", "pwd", windows=False)[0], "ask")
+        root = Path.cwd().resolve()
+        with patch("task_tools.start_command", side_effect=AssertionError("No shell needed")):
+            result = execute(root, "edit", "run_command", {"command": "cd" if os.name == "nt" else "pwd"},
+                             True, lambda *_: None, lambda: None, 2000)
+        self.assertEqual(result["stdout"].strip(), str(root))
 
     def test_prefix_depth_token_matching_and_deny_precedence(self):
         for command, argv in (

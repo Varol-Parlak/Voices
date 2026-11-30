@@ -1500,3 +1500,74 @@ textarea#msgInput::placeholder {
     max-width: min(175px, 100%);
   }
 }
+
+.task-usage,
+.context-usage,
+.approval-risks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.task-usage {
+  justify-content: space-between;
+  padding: 4px 8px 7px;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-usage { gap: 6px; }
+.context-usage meter { width: 6ch; height: 10px; }
+
+.approval-risks { margin: 0 0 10px; }
+.approval-risks span {
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--amber) 40%, transparent);
+  border-radius: 5px;
+  color: var(--amber);
+  font-size: 0.78rem;
+}
+
+.tool-result-note { margin: 8px 0 0; color: var(--text-secondary); }
+
+.task-plan {
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card-bg);
+}
+
+.task-plan h3,
+.command-rules-dialog h2 { margin: 0; font-size: 1rem; }
+.task-plan ol { list-style: none; padding: 0; margin: 8px 0 0; }
+.task-plan li,
+.command-rules-dialog li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+}
+.task-plan li + li,
+.command-rules-dialog li + li { border-top: 1px solid var(--border); }
+.plan-state { color: var(--text-secondary); white-space: nowrap; font-size: 0.8rem; }
+.task-plan [data-state="in_progress"] .plan-state { color: var(--blue-hover); }
+.task-plan [data-state="completed"] .plan-state { color: var(--green); }
+
+.command-rules-dialog {
+  color: var(--text);
+  background: var(--card-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  max-width: min(520px, calc(100vw - 32px));
+  width: 100%;
+  padding: 16px;
+}
+.command-rules-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.command-rules-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.command-rules-dialog ul { list-style: none; margin: 0; padding: 0; }
+.command-rules-dialog code { overflow-wrap: anywhere; }
+#commandRulesProject { color: var(--text-secondary); }
+#commandRulesError { color: var(--red); }

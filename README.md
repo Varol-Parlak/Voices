@@ -40,23 +40,59 @@ Click **Refresh options** in Voices to see the folder. Use **General chat** for 
 
 ## Run a task
 
-1. Select a project, provider, and model. Choose **Read only** for project inspection. Choose **Edit files** to modify files and request approval for commands or deletions.
-2. Enter a request. Open the task activity to see tool calls, command output, and file diffs.
-3. Review requests to delete a file or run a shell command. **Approve once** authorizes the specific action. Shell commands run with your account permissions and start in the selected project. On Windows, Voices uses a Job Object to stop the command and its children.
-4. Use **Stop** to cancel and **Continue** to resume a cancelled or interrupted task. If Voices cannot tell whether a previous tool ran, the task records that uncertainty and asks the model to inspect the current state.
-5. Use **Undo file changes** on a finished task to restore files recorded by its file tools. Voices checks each file for later changes before restoring any file. Changes made by shell commands and file edits recorded before this feature require manual review.
+1. Select a project, provider, and model. **Read only** offers `list_files`, paged `read_file`, `glob`, `grep`, `git_status`, `git_diff`, `git_log`, `git_show`, and `update_plan`. **Edit files** adds `edit_file`, `multi_edit`, `write_file`, `delete_file`, and `run_command`.
+2. Enter a request. Open task activity to inspect tool calls, command output, and diffs. Read and search results report truncation and paging where applicable. Voices tracks file reads and revisions per task. Read an existing file before editing or overwriting it. `multi_edit` applies its replacements in order and saves only when every edit matches.
+3. Review commands in the approval card. **Approve once** authorizes the action. **Allow for this task** saves a command prefix until the task ends. **Always allow** saves the shown prefix for this project. Use **Command rules** to review and remove saved prefixes. The built-in allowlist only covers the shell built-in for printing the working directory. Deletion always requires approval.
+4. Use **Stop** to cancel and **Continue** to resume a cancelled or interrupted task. Round, time, and task-token limits interrupt work and Continue grants a fresh allowance. If a prior command or edit may have run before an interruption, Voices reports the uncertainty and asks the model to inspect the current state.
+5. Use **Undo file changes** on a finished task to restore changes recorded by its file tools. Voices checks recorded revisions before restoring files. Review shell changes and edits from older tasks manually. Undo may leave empty directories created by `write_file`.
 
-The sidebar groups saved tasks by conversation. Opening Voices again lets you reopen those tasks. **New chat** starts a separate conversation. The local task database is `memory/tasks.sqlite3`. The project index is under `memory/chroma`.
+Shell commands run with your account permissions in the selected project. Compound commands and ambiguous quoting ask each time. Remembered rules match whole tokens, are stored in `memory/permissions.json`, and only apply to the selected project or task. The environment allowlist keeps ordinary toolchain settings. To add one, set `VOICES_ENV_PASSTHROUGH` to comma-separated variable names. Names containing `KEY`, `TOKEN`, `SECRET`, or `PASSWORD` are always dropped.
+
+For project tasks, Voices reads `AGENTS.md` from the Git root down to the selected folder. At each level it falls back to `GEMINI.md`, then `CLAUDE.md`. Closer instructions take precedence over parent instructions. User requests and built-in permission checks take precedence over project instructions. The task plan updates in place as work advances.
+
+The sidebar groups saved tasks by conversation. **New chat** starts another conversation. The local task database is `memory/tasks.sqlite3`. The project index is under `memory/chroma`.
 
 For a supported Gemini model, turn on **Flex (50% off)** next to the model picker to use Google's discounted inference tier. The browser tab remembers the toggle, and each new task uses the setting at send time. You can change it between turns in the same conversation. Voices allows up to 15 minutes per Flex attempt and retries HTTP 429 and 503 up to four times on Flex. Time spent on Flex requests and retry waits is excluded from the task's normal execution budget.
 
-You can change task limits with `VOICES_MAX_SECONDS`, `VOICES_MAX_ROUNDS`, `VOICES_MAX_OUTPUT_TOKENS`, `VOICES_MAX_TOOL_CHARS`, and `VOICES_MAX_CONTEXT_CHARS` in `.env`. Time spent waiting for approval does not count toward the execution limit. Continue after cancellation or interruption starts a fresh timer. Voices drops older chat exchanges first when it reaches the context budget and keeps the current tool conversation intact.
+## Task limits and usage
+
+The usage footer shows cumulative input, output, and cached tokens when the provider reports them, plus elapsed execution time, rounds, and the current context estimate. Context management drops older conversation exchanges, clears old tool results from the model request, and can request a handoff summary. Full tool results remain available in the activity history. A **Context compacted** notice appears when a summary replaces earlier messages.
+
+| Environment setting | Default |
+| --- | --- |
+| `VOICES_MAX_ROUNDS` | 100 model rounds per run |
+| `VOICES_MAX_SECONDS` | 1800 seconds per run, excluding approval and Flex waits |
+| `VOICES_MAX_OUTPUT_TOKENS` | Gemini 32768, clamped to the discovered output limit. Ollama 4096 |
+| `VOICES_MAX_TOOL_CHARS` | 30000 characters per result sent to the model |
+| `VOICES_CONTEXT_TOKENS` | Gemini up to 200000, capped by the model. Ollama uses `VOICES_OLLAMA_NUM_CTX` |
+| `VOICES_MAX_CONTEXT_CHARS` | Unset. Set a legacy hard character cap |
+| `VOICES_MAX_TOTAL_TOKENS` | 4000000 non-cached input, output, and thinking tokens per run. Set 0 to disable |
+| `VOICES_GEMINI_THINKING` | Model default. Set `low`, `medium`, `high`, or an integer where supported |
+| `VOICES_OLLAMA_NUM_CTX` | 16384 |
 
 ## Check changes
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_voices
+.\.venv\Scripts\python.exe -m unittest discover -v
 node --check templates/scripts.js
 ```
 
-The automated tests use mocked model responses and do not consume Gemini credits.
+The suite uses mocked model responses and does not consume Gemini credits. The HTTP smoke test exercises real Git and test commands against a temporary fixture. It uses an ephemeral
+loopback port when available and Flask's HTTP test client in restricted environments.
+
+## Manual Gemini smoke test
+
+Run this from the Voices checkout after setting up Python and configuring a Gemini model in `.env`.
+
+```powershell
+$voicesFixture = Join-Path $env:TEMP ("voices-smoke-" + [guid]::NewGuid())
+git clone --local . $voicesFixture
+$voicesFixture
+.\.venv\Scripts\python.exe server.py
+```
+
+Add the printed scratch path as a project in your local `goals.json` using the setup example. Open http://127.0.0.1:5500, click **Refresh options**, then select the scratch project, an available Gemini model, and **Edit files**. Send:
+
+> Find where task limits are defined and add a new `VOICES_FOO` env var with a unit test, then run the tests. Run the same test command a second time to verify the saved approval.
+
+Expect a task plan, search and read activity, and successful edits without supplying a revision hash. On the first test run, click **Always allow** for the suggested command prefix. The second run should show an **Auto-approved** badge. The usage footer should show token counts, and the final answer should report both test results. Use **Command rules** to remove the saved prefix when finished.

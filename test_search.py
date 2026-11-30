@@ -104,6 +104,7 @@ class SearchTests(unittest.TestCase):
         git("add", "--", ".env", "visible.txt", ".gitignore")
         git("-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-m", "fixture")
         self.assertNotIn("ignored.txt", self.call("glob", pattern="**")["files"])
+        git("config", "core.autocrlf", "true")
         for name in (".env", "visible.txt"):
             (self.root / name).write_text("private" if name == ".env" else "public", encoding="utf-8")
         self.assertEqual(self.call("git_status")["entries"], [{"path": "visible.txt", "status": " M"}])

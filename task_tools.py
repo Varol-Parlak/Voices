@@ -15,6 +15,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from command_policy import working_directory_command
 from edit_tools import apply_edit, normalize_newlines
 from git_tools import git_result
 from search_tools import glob_result, grep_result
@@ -402,6 +403,11 @@ def start_command(root, command, env):
 
 
 def run_command(root, command, emit, checkpoint, limit):
+    # This exact built-in does not need a shell or its platform startup hooks.
+    if working_directory_command(command):
+        text = f"{root}\n"
+        emit("command_output", {"stream": "stdout", "text": text})
+        return {"stdout": text[:limit], "stderr": "", "exit_code": 0, "truncated": len(text) > limit}
     env = scrub_environment()
     process, job = start_command(root, command, env)
     pending = queue.Queue(maxsize=32)

@@ -200,14 +200,17 @@ def _read_gemini_stream(client, model, contents, config, emit, checkpoint, flex)
             for part in candidate.content.parts or [] if candidate.content else []:
                 function = part.function_call
                 if function and (not function.name or getattr(function, "will_continue", False)
-                                 or getattr(function, "partial_args", None)):
+                                 or getattr(function, "partial_args", None)
+                                 or truncated and function.args is None):
                     partial_call = True
                     continue
                 parts.append(part)
                 if not flex and part.text and not part.thought:
                     emit("text", {"text": part.text})
-                if part.function_call:
-                    calls.append(part.function_call.model_dump(mode="json", exclude_none=True))
+                if function:
+                    call = function.model_dump(mode="json", exclude_none=True)
+                    call.setdefault("args", {})
+                    calls.append(call)
     checkpoint()
     if not parts and not (truncated or partial_call):
         raise ValueError("Gemini returned no response.")

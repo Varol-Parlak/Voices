@@ -42,6 +42,7 @@ let answerRaw = "";
 let renderPending = false;
 let approval = null;
 let commandOutput = null;
+let planWidget = null;
 let options = null;
 let busy = false;
 let currentStatus = "";
@@ -120,9 +121,9 @@ function copyIconSvg() {
   }, [rect, path]);
 }
 
-async function api(path, data) {
+async function api(path, data, method = "POST") {
   const response = await fetch(path, data === undefined ? {} : {
-    method: "POST",
+    method,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
@@ -407,6 +408,7 @@ function renderPermissionMenu() {
 }
 
 function syncAllMenusAndLabels() {
+  byId("commandRulesBtn").hidden = !state.project;
   syncToolbarLabels();
   renderProjectMenu();
   renderVoiceMenu();
@@ -811,6 +813,7 @@ function addStepCard(title, content, { open = false, badge = "", badgeKind = "",
 function showApproval(action, id) {
   approval?.remove();
   const call = action.call;
+  if (!call || typeof call.name !== "string" || !action.id) return;
   const card = document.createElement("div");
   card.className = "approval-card";
 
@@ -825,7 +828,8 @@ function showApproval(action, id) {
   header.append(title, dir);
 
   const pre = document.createElement("pre");
-  pre.textContent = JSON.stringify(call.args || call.arguments, null, 2);
+  const args = call.args || call.arguments || {};
+  pre.textContent = call.name === "run_command" ? args.command : JSON.stringify(args, null, 2);
   card.append(header, pre);
 
   if (call.name === "run_command") {
@@ -833,17 +837,33 @@ function showApproval(action, id) {
     caution.className = "approval-caution";
     caution.textContent = "The working directory sets the starting location. This command runs with your account permissions.";
     card.append(caution);
+    if (Array.isArray(action.risk) && action.risk.length) {
+      const risks = document.createElement("div");
+      risks.className = "approval-risks";
+      for (const risk of action.risk.filter(value => typeof value === "string")) {
+        const badge = document.createElement("span");
+        badge.textContent = risk;
+        risks.append(badge);
+      }
+      card.append(risks);
+    }
   }
 
   const btns = document.createElement("div");
   btns.className = "approval-buttons";
-  for (const approved of [true, false]) {
+  const choices = [["Approve once", true, null]];
+  const suggestion = action.suggested_rule?.label;
+  if (call.name === "run_command" && typeof suggestion === "string" && suggestion) {
+    choices.push(["Allow for this task", true, "task"], [`Always allow ${suggestion}`, true, "project"]);
+  }
+  choices.push(["Reject", false, null]);
+  for (const [label, approved, remember] of choices) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = approved ? "btn-approve" : "btn-reject";
-    button.textContent = approved ? "Approve once" : "Reject";
+    button.textContent = label;
     button.addEventListener("click", () => run(() =>
-      api(`/api/tasks/${id}/decision`, { action: action.id, approved })));
+      api(`/api/tasks/${id}/decision`, { action: action.id, approved, ...(remember ? { remember } : {}) })));
     btns.append(button);
   }
   card.append(btns);
@@ -852,8 +872,104 @@ function showApproval(action, id) {
   approval = card;
 }
 
+function renderPlan(plan) {
+  if (!Array.isArray(plan) || !plan.length) return;
+  if (!planWidget) {
+    planWidget = document.createElement("section");
+    planWidget.className = "task-plan";
+    const title = document.createElement("h3");
+    title.textContent = "Task plan";
+    planWidget.append(title, document.createElement("ol"));
+    chat.append(planWidget);
+  }
+  const list = planWidget.querySelector("ol");
+  list.replaceChildren();
+  const labels = { pending: "Pending", in_progress: "In progress", completed: "Completed" };
+  for (const item of plan) {
+    if (!item || typeof item.step !== "string" || !Object.hasOwn(labels, item.status)) continue;
+    const row = document.createElement("li");
+    row.dataset.state = item.status;
+    const label = document.createElement("span");
+    label.textContent = item.step;
+    const status = document.createElement("span");
+    status.className = "plan-state";
+    status.textContent = labels[item.status];
+    row.append(label, status);
+    list.append(row);
+  }
+}
+
+const quantity = value => typeof value === "number" && Number.isFinite(value) && value >= 0
+  ? value.toLocaleString() : "—";
+
+function renderUsage(data) {
+  if (!data?.total || !data?.context) return;
+  const { input, output, cached } = data.reported === false ? {} : data.total;
+  const { used, window: capacity } = data.context;
+  const elapsed = Number.isFinite(data.elapsed) ? ` · ${Math.round(data.elapsed)}s` : "";
+  byId("usageTotals").textContent = `Tokens ${quantity(input)} in · ${quantity(output)} out · ${quantity(cached)} cached · ${quantity(data.round)} rounds${elapsed}`;
+  byId("contextQuantity").textContent = `${quantity(used)} / ${quantity(capacity)}`;
+  const meter = byId("contextMeter");
+  meter.hidden = !(Number.isFinite(capacity) && capacity > 0 && Number.isFinite(used));
+  if (!meter.hidden) {
+    meter.max = capacity;
+    meter.value = Math.min(used, capacity);
+  }
+  byId("taskUsage").hidden = false;
+}
+
+function renderToolResult(data) {
+  let badge = "";
+  let badgeKind = "";
+  if (data.error) {
+    badge = "error";
+    badgeKind = "is-err";
+  } else if (data.exit_code !== undefined) {
+    badge = `exit ${data.exit_code}`;
+    badgeKind = data.exit_code === 0 ? "is-ok" : "is-err";
+  } else if (data.changed) {
+    badge = "updated";
+    badgeKind = "is-ok";
+  } else if (typeof data.count === "number") {
+    badge = `${quantity(data.count)} ${data.name === "grep" ? "matches" : "files"}`;
+  }
+  let text = data.error || data.diff || data.text;
+  if (data.name === "run_command" && !text) {
+    text = [data.stdout, data.stderr].filter(Boolean).join("\n") || "No command output.";
+  } else if (!text && Array.isArray(data.entries)) {
+    text = data.entries.map(entry => typeof entry === "string" ? entry : `${entry?.status || ""} ${entry?.path || ""}`)
+      .join("\n") || "No entries.";
+  } else if (!text && Array.isArray(data.counts)) {
+    text = data.counts.map(entry => `${entry?.path || ""}: ${quantity(entry?.count)}`).join("\n") || "No matches.";
+  } else if (!text && (Array.isArray(data.files) || Array.isArray(data.lines))) {
+    text = (data.files || data.lines).join("\n") || (data.name === "grep" ? "No matches." : "No files.");
+  }
+  if (!text) text = data.name === "git_diff" || data.name === "git_show" ? "No visible changes." : JSON.stringify(data, null, 2);
+  const [card] = addStepCard(
+    `${formatName(data.name)} result`, text,
+    { open: Boolean(data.diff && data.changed), badge, badgeKind, isDiff: Boolean(data.diff) },
+  );
+  if (data.truncated || data.warning) {
+    const details = document.createElement("p");
+    details.className = "tool-result-note";
+    const remaining = data.next_start_line ? `Continue from line ${data.next_start_line}.`
+      : data.next_offset != null ? `Next offset ${data.next_offset}.` : "";
+    const hint = data.name === "glob" || data.name === "grep" ? "Results truncated. Narrow your search." : "Output truncated.";
+    details.textContent = [data.truncated && (data.hint || hint), remaining, data.warning].filter(Boolean).join(" ");
+    card.querySelector(".step-card-body").append(details);
+  }
+}
+
 function handleEvent(event, id) {
-  const { kind, data } = JSON.parse(event.data);
+  try {
+    const { kind, data } = JSON.parse(event.data) || {};
+    if (typeof kind === "string" && data && typeof data === "object") applyTaskEvent(kind, data, id);
+  } catch {
+    // A malformed or newer event must not interrupt the remaining stream.
+  }
+}
+
+function applyTaskEvent(kind, data, id) {
   switch (kind) {
     case "turn":
       flushAnswerRender();
@@ -892,34 +1008,24 @@ function handleEvent(event, id) {
     case "approval":
       showApproval(data, id);
       break;
+    case "plan":
+      renderPlan(data.plan);
+      break;
+    case "usage":
+      renderUsage(data);
+      break;
     case "tool_started":
+      if (typeof data.call?.name !== "string") break;
       commandOutput = null;
       addStepCard(
         `Running ${data.call.name.replaceAll("_", " ")}`,
         JSON.stringify(data.call.args || data.call.arguments, null, 2),
+        { badge: data.auto?.reason ? `Auto-approved: ${data.auto.reason}` : "", badgeKind: "is-ok" },
       );
       break;
-    case "tool_result": {
-      const hasError = Boolean(data.error);
-      let badge = "";
-      let badgeKind = "";
-      if (data.exit_code !== undefined) {
-        badge = `exit ${data.exit_code}`;
-        badgeKind = data.exit_code === 0 ? "is-ok" : "is-err";
-      } else if (hasError) {
-        badge = "error";
-        badgeKind = "is-err";
-      } else if (data.changed) {
-        badge = "updated";
-        badgeKind = "is-ok";
-      }
-      addStepCard(
-        `${data.name.replaceAll("_", " ")} result`,
-        data.diff || JSON.stringify(data, null, 2),
-        { open: Boolean(data.diff), badge, badgeKind, isDiff: Boolean(data.diff) },
-      );
+    case "tool_result":
+      if (typeof data.name === "string" && (data.name !== "update_plan" || data.error)) renderToolResult(data);
       break;
-    }
     case "command_output":
       if (!commandOutput) [, commandOutput] = addStepCard("Command output", "", { open: true });
       commandOutput.append(document.createTextNode(`[${data.stream}] ${data.text}`));
@@ -931,7 +1037,7 @@ function handleEvent(event, id) {
       addNotice(data.message, false);
       break;
     case "summary":
-      if (data.changed.length) addStepCard("Files changed", data.changed.join("\n"));
+      if (Array.isArray(data.changed) && data.changed.length) addStepCard("Files changed", data.changed.join("\n"));
       break;
     case "undo":
       addNotice(`Undid changes to ${data.path}.`, false);
@@ -965,7 +1071,8 @@ async function openTask(id) {
 
   byId("chatTitle").textContent = task.prompt.split("\n")[0].slice(0, 80) || "Conversation";
   chat.replaceChildren();
-  answerWrap = approval = commandOutput = null;
+  answerWrap = approval = commandOutput = planWidget = null;
+  byId("taskUsage").hidden = true;
   answerRaw = "";
   addUserMessage(task.prompt);
   updateStatus(task.status);
@@ -1186,6 +1293,8 @@ async function submitTask(payload) {
 }
 
 function showEmptyChat() {
+  planWidget = null;
+  byId("taskUsage").hidden = true;
   byId("chatTitle").textContent = "New chat";
   chat.replaceChildren(byId("emptyChat").content.cloneNode(true));
 }
@@ -1338,6 +1447,53 @@ byId("sidebarBackdrop").addEventListener("click", closeMobileSidebar);
 if (localStorage.getItem("voices-sidebar-collapsed") === "1") {
   appLayout.classList.add("sidebar-collapsed");
 }
+
+const commandRulesDialog = byId("commandRulesDialog");
+
+function renderRules(project, rules) {
+  const list = byId("commandRulesList");
+  list.replaceChildren();
+  if (!Array.isArray(rules) || !rules.length) {
+    const empty = document.createElement("li");
+    empty.textContent = "No saved rules.";
+    list.append(empty);
+    return;
+  }
+  for (const rule of rules) {
+    const row = document.createElement("li");
+    const code = document.createElement("code");
+    code.textContent = `${rule.kind === "deny" ? "Deny" : "Allow"}: ${rule.label}`;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "action-pill-btn";
+    button.textContent = "Remove";
+    button.setAttribute("aria-label", `Remove rule ${rule.label}`);
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      byId("commandRulesError").textContent = "";
+      try {
+        const result = await api("/api/permissions", { project, id: rule.id }, "DELETE");
+        if (commandRulesDialog.open) renderRules(project, result.rules);
+      } catch (error) {
+        byId("commandRulesError").textContent = error.message;
+        button.disabled = false;
+      }
+    });
+    row.append(code, button);
+    list.append(row);
+  }
+}
+
+byId("commandRulesBtn").addEventListener("click", () => run(async () => {
+  const project = state.project;
+  if (!project) return;
+  const result = await api(`/api/permissions?${new URLSearchParams({ project })}`);
+  if (state.project !== project || commandRulesDialog.open) return;
+  byId("commandRulesProject").textContent = projectName(project);
+  byId("commandRulesError").textContent = "";
+  renderRules(project, result.rules);
+  commandRulesDialog.showModal();
+}));
 
 /* Event Bindings */
 composer.addEventListener("submit", event => {

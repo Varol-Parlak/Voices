@@ -24,6 +24,7 @@ def check_token_limit(data, limits):
 def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
     usage = data.setdefault("usage", {})
     observed = turn.usage or {}
+    usage["reported"] = usage.get("reported", False) or bool(observed)
     for key in USAGE_KEYS:
         usage[key] = usage.get(key, 0) + observed.get(key, 0)
     if calibrate and observed.get("input", 0):
@@ -31,7 +32,7 @@ def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
         usage["last_chars"] = size.chars
     data["model_turns"] = data.get("model_turns", 0) + 1
     emit("usage", {"round": data["round"], "turn": data["model_turns"],
-                   "total": {key: usage[key] for key in USAGE_KEYS},
+                   "total": {key: usage[key] for key in USAGE_KEYS}, "reported": usage["reported"],
                    "context": {"used": observed.get("input") or size.tokens, "window": limits.context},
                    "elapsed": round(elapsed, 1)})
 

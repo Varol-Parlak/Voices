@@ -29,7 +29,7 @@ def scrub_environment():
 def bounded_process(argv, *, env, limit, checkpoint, timeout=15):
     """Read a bounded prefix, killing the process on overflow, timeout or cancellation."""
     with subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, env=env) as process:
+                          stderr=subprocess.DEVNULL, env=env) as process:
         chunks = queue.Queue(maxsize=4)
         stopped = threading.Event()
 

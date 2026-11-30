@@ -99,10 +99,14 @@ def evaluate(name, command="", rules=None, grants=(), windows=None):
                 return kind, f"rule: {label(rule)} ({source})"
     # Use only an exact shell built-in that prints the working directory. Git
     # operations have dedicated structured tools with protected-path filtering.
-    safe_command = "cd" if windows else "pwd"
-    if command.strip() == safe_command:
+    if working_directory_command(command, windows):
         return "allow", "built-in: working directory"
     return "ask", ""
+
+
+def working_directory_command(command, windows=None):
+    windows = os.name == "nt" if windows is None else windows
+    return command.strip() == ("cd" if windows else "pwd")
 
 
 def label(rule):
