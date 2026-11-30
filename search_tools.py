@@ -11,8 +11,8 @@ import time
 from pathlib import Path
 
 if __name__ != "__main__":
-    from git_tools import git, paths_from_git
     from process_tools import scrub_environment
+    from project_paths import ProjectPaths
 
 FILE_CAP = 20_000
 NARROW = "Results were truncated. Narrow the path or glob."
@@ -56,41 +56,15 @@ def glob_to_regex(pattern):
         raise ValueError(f"Invalid glob: {exc}.") from exc
 
 
-def walk_files(root, base, checkpoint):
-    from git_tools import visible_path
-    for directory, folders, files in os.walk(base):
-        checkpoint()
-        current = Path(directory).relative_to(root)
-        folders[:] = sorted(folder for folder in folders
-                            if visible_path(root, str(current / folder)) is not None)
-        yield from ((current / file).as_posix() for file in sorted(files))
-
-
-def candidate_files(root, base, checkpoint):
-    from git_tools import visible_path
+def candidate_files(root, base, checkpoint, policy=None):
     from task_tools import MAX_FILE
 
-    capped = False
-    relative = base.relative_to(root).as_posix()
-    if base.is_file():
-        names = [relative]
-    else:
-        try:
-            raw, capped = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", relative],
-                              checkpoint)
-            names = paths_from_git(raw)
-        except ValueError as exc:
-            if "not in a Git work tree" not in str(exc) and "Git is unavailable" not in str(exc):
-                raise
-            names = walk_files(root, base, checkpoint)
-    files = {}
-    for index, name in enumerate(names):
+    policy = policy or ProjectPaths(root, checkpoint)
+    files = []
+    for index, path in enumerate((base,) if base.is_file() else policy.walk(base)):
         checkpoint()
         if index >= FILE_CAP:
-            return list(files.items()), True
-        path = visible_path(root, name)
-        if path is None or not (path == base or path.is_relative_to(base)):
-            continue
+            return files, True
         try:
             info = path.stat()
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
@@ -100,13 +74,13 @@ def candidate_files(root, base, checkpoint):
                     continue
         except OSError:
             continue
-        files[name] = info.st_mtime_ns
-    return list(files.items()), capped
+        files.append((path.relative_to(root).as_posix(), info.st_mtime_ns))
+    return files, False
 
 
-def glob_result(root, base, pattern, checkpoint):
+def glob_result(root, base, pattern, checkpoint, *, policy=None):
     matcher = glob_to_regex(pattern)
-    entries, capped = candidate_files(root, base, checkpoint)
+    entries, capped = candidate_files(root, base, checkpoint, policy)
     matches = sorted(((name, mtime) for name, mtime in entries if matcher.fullmatch(name)),
                      key=lambda entry: (-entry[1], entry[0]))
     truncated = capped or len(matches) > 200
@@ -114,24 +88,19 @@ def glob_result(root, base, pattern, checkpoint):
             "truncated": truncated, **({"hint": NARROW} if truncated else {})}
 
 
-def grep_result(root, base, args, checkpoint, limit):
+def grep_result(root, base, args, checkpoint, limit, *, policy=None):
     matcher = glob_to_regex(args["glob"]) if args.get("glob") else None
     try:
         re.compile(args["pattern"])
     except re.error as exc:
         raise ValueError(f"Invalid regular expression: {exc}.") from exc
-    entries, capped = candidate_files(root, base, checkpoint)
-    from git_tools import visible_path
+    entries, capped = candidate_files(root, base, checkpoint, policy)
 
     # Python's regex engine cannot be interrupted mid-match. Use one isolated
     # worker for the scan so pathological patterns remain cancellable.
-    paths = []
-    for name, _ in entries:
-        checkpoint()
-        if not matcher or matcher.fullmatch(name):
-            path = visible_path(root, name)
-            if path is not None:
-                paths.append((name, str(path)))
+    names = [name for name, _ in entries if not matcher or matcher.fullmatch(name)]
+    policy = policy or ProjectPaths(root, checkpoint)
+    paths = [(name, str(path)) for name, path in policy.candidates(names).items()]
     with tempfile.TemporaryFile() as request, tempfile.TemporaryFile() as response:
         request.write(json.dumps({"paths": paths, "args": args, "limit": limit}).encode())
         request.seek(0)

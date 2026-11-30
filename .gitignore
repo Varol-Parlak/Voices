@@ -1,5 +1,7 @@
 projects_cache.json           
 projects.json          
+/goals.json
+/goals.json.*
 memory/                
 context_stash.txt      
 to-do.txt

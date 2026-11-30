@@ -351,7 +351,7 @@ class VoicesTests(unittest.TestCase):
         )
         with patch("context.INDEX_CACHE_FILE", self.root / "cache.json"), patch(
             "context._get_project_col", return_value=index
-        ), patch("context.ignored_paths", return_value={"cache.json"}):
+        ):
             index.upsert.side_effect = RuntimeError("Embedding unavailable")
             self.assertFalse(sync_all_goals({str(self.root): "original"}))
             index.delete.assert_not_called()

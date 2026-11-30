@@ -243,6 +243,19 @@
   <p id="commandRulesError" role="alert"></p>
 </dialog>
 
+<dialog class="command-rules-dialog" id="addProjectDialog" aria-labelledby="addProjectTitle">
+  <form id="addProjectForm">
+    <div class="command-rules-header">
+      <h2 id="addProjectTitle">Add project</h2>
+      <button class="action-pill-btn" type="button" id="closeAddProject">Close</button>
+    </div>
+    <label class="project-path-label" for="addProjectPath">Absolute folder path</label>
+    <input id="addProjectPath" required spellcheck="false" autocomplete="off">
+    <p id="addProjectError" role="alert"></p>
+    <button class="action-pill-btn" id="submitAddProject" type="submit">Add project</button>
+  </form>
+</dialog>
+
 <template id="emptyChat">
   <div class="welcome-hero">
     <img src="voices_logo.svg" width="56" height="56" alt="">

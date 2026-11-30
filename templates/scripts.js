@@ -14,6 +14,7 @@ const errorEl = byId("error");
 const imageUpload = byId("imageUpload");
 const historySearch = byId("historySearch");
 const clearSearch = byId("clearSearch");
+const addProjectDialog = byId("addProjectDialog");
 
 const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const activeStatuses = new Set(["queued", "running", "waiting", "cancelling"]);
@@ -304,6 +305,14 @@ function renderProjectMenu() {
       }));
     }
   }
+  const add = createPopoverItem("Add project", "Register an existing folder", false, () => {
+    byId("addProjectError").textContent = "";
+    addProjectDialog.showModal();
+    byId("addProjectPath").focus();
+  });
+  add.setAttribute("role", "menuitem");
+  add.removeAttribute("aria-checked");
+  menu.append(add);
 }
 
 function renderVoiceMenu() {
@@ -1496,6 +1505,35 @@ byId("commandRulesBtn").addEventListener("click", () => run(async () => {
 }));
 
 /* Event Bindings */
+byId("closeAddProject").addEventListener("click", () => addProjectDialog.close());
+byId("addProjectForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = byId("submitAddProject");
+  if (button.disabled) return;
+  const input = byId("addProjectPath");
+  const error = byId("addProjectError");
+  error.textContent = "";
+  button.disabled = true;
+  try {
+    const { path, goal } = await api("/api/projects", { path: input.value });
+    if (options) {
+      options.projects[path] = goal;
+      syncAllMenusAndLabels();
+    } else {
+      await loadOptions();
+    }
+    input.value = "";
+    if (addProjectDialog.open) {
+      addProjectDialog.close();
+      toggleMenu("projectPickerBtn", "projectMenu");
+    }
+  } catch (failure) {
+    error.textContent = failure.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 composer.addEventListener("submit", event => {
   event.preventDefault();
   if (isTaskActive()) {

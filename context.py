@@ -4,16 +4,14 @@ import chromadb
 import ast
 import threading
 import tempfile
-import subprocess
 from pathlib import Path
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 from memory import OllamaEmbeddings, CHROMA_DIR
-from task_tools import resolve_path
+from project_paths import ENV_TEMPLATES, ProjectPaths
+from project_registry import configured_folders, load_goals
 
 BASE_DIR            = Path(__file__).parent
-GOALS_FILE          = BASE_DIR / "goals.json"
-PROJECTS_FILE       = BASE_DIR / "projects.json"   # Legacy fallback
 INDEX_CACHE_FILE    = CHROMA_DIR.parent / "project_index_v3.json"
 CHUNK_SIZE          = 20   
 TOP_K_CHUNKS        = 4    
@@ -37,25 +35,6 @@ def _get_project_col():
 # ==========================================
 # GOALS SYSTEM
 # ==========================================
-
-def load_goals() -> dict:
-    """Load goals.json. Falls back to projects.json for backwards compatibility."""
-    if GOALS_FILE.exists():
-        return json.loads(GOALS_FILE.read_text(encoding="utf-8"))
-    # Legacy fallback: convert old projects.json format to goals format
-    if PROJECTS_FILE.exists():
-        old = json.loads(PROJECTS_FILE.read_text(encoding="utf-8"))
-        goals = {}
-        for keyword, paths in old.items():
-            goal_id = keyword.replace(" ", "_")
-            goals[goal_id] = {
-                "keywords": [keyword],
-                "folders": list(paths.values()),
-                "profile": ""
-            }
-        return goals
-    return {}
-
 
 def detect_goals(user_input: str, goals: dict) -> list[str]:
     """
@@ -283,59 +262,13 @@ def index_single_file(filepath: Path, folder: str, goal_id: str):
         return False
 
 
-def indexable(root, path, check_ignore=True):
+def indexable(path):
     try:
-        relative = path.relative_to(root)
-        if resolve_path(root, str(relative)) != path:
-            return False
-        if path.suffix.lower() not in INDEXED_EXTENSIONS or not path.is_file():
-            return False
-        if path.stat().st_size > 5 * 1024 * 1024:
-            return False
-        return not check_ignore or relative.as_posix() not in ignored_paths(root, [relative.as_posix()])
-    except (OSError, ValueError):
+        return ((path.suffix.lower() in INDEXED_EXTENSIONS or path.name.casefold() in ENV_TEMPLATES)
+                and path.is_file()
+                and path.stat().st_size <= 5 * 1024 * 1024)
+    except OSError:
         return False
-
-
-def ignored_paths(root, paths):
-    if not paths:
-        return set()
-    git = subprocess.run(
-        ["git", "-C", str(root), "check-ignore", "-z", "--stdin"],
-        input=("\0".join(paths) + "\0").encode("utf-8"), stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, timeout=15, check=False,
-    )
-    if git.returncode == 128 and b"not a git repository" in git.stderr:
-        return set()
-    if git.returncode not in (0, 1):
-        raise ValueError("Git could not check project ignore rules.")
-    return set(git.stdout.decode("utf-8").split("\0"))
-
-
-def iter_project_files(root):
-    for folder, dirs, files in os.walk(root):
-        parent = Path(folder)
-        accepted = []
-        for name in dirs:
-            directory = parent / name
-            try:
-                if resolve_path(root, str(directory.relative_to(root))) == directory:
-                    accepted.append(name)
-            except (ValueError, OSError):
-                continue
-        dirs[:] = accepted
-        for name in files:
-            yield parent / name
-
-
-def configured_folders():
-    folders = {}
-    for goal, settings in load_goals().items():
-        for folder in settings.get("folders", []):
-            path = Path(folder).expanduser().resolve()
-            if path.is_dir():
-                folders[str(path)] = goal
-    return folders
 
 
 def sync_all_goals(folders=None):
@@ -349,11 +282,8 @@ def sync_all_goals(folders=None):
     col = _get_project_col()
     for folder, goal in folders.items():
         root = Path(folder)
-        files = {file.relative_to(root).as_posix(): file for file in iter_project_files(root)
-                 if indexable(root, file, check_ignore=False)}
-        ignored = ignored_paths(root, list(files))
-        for relative, file in files.items():
-            if relative in ignored:
+        for file in ProjectPaths(root).walk(root):
+            if file == INDEX_CACHE_FILE or not indexable(file):
                 continue
             try:
                 stat = file.stat()
@@ -399,7 +329,7 @@ class ProjectFileHandler(FileSystemEventHandler):
             path = Path(value)
             try:
                 relative = path.relative_to(self.root)
-                if resolve_path(self.root, str(relative)) != path:
+                if ProjectPaths(self.root).resolve(relative) != path:
                     continue
             except (OSError, ValueError):
                 continue
@@ -496,6 +426,18 @@ def query_hybrid_search(folders: list, query: str, goal_id: str = "", top_k: int
     documents = results["documents"][0]
     distances = results.get("distances", [[]])[0]
     metadatas = results.get("metadatas", [[]])[0]
+    visible_files = set()
+    for folder in folder_strings:
+        root = Path(folder)
+        paths = [Path(meta["file"]) for meta in metadatas
+                 if meta.get("folder") == folder and isinstance(meta.get("file"), str)]
+        try:
+            candidates = ProjectPaths(root).candidates(
+                file.relative_to(root) for file in paths if file.is_relative_to(root)
+            )
+        except (OSError, ValueError):
+            continue
+        visible_files.update((folder, str(file)) for file in candidates.values() if indexable(file))
     
     scored_candidates = []
     
@@ -503,8 +445,7 @@ def query_hybrid_search(folders: list, query: str, goal_id: str = "", top_k: int
         if idx >= len(metadatas):
             continue
         metadata = metadatas[idx]
-        file = Path(metadata["file"])
-        if not file.is_file() or not indexable(Path(metadata["folder"]), file):
+        if (metadata.get("folder"), metadata.get("file")) not in visible_files:
             continue
         distance = distances[idx] if idx < len(distances) else DISTANCE_THRESHOLD
         

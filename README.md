@@ -24,19 +24,13 @@ To enable Gemini, add the settings in `.env.example` to your local `.env`. Use a
 
 ## Add a project
 
-Add an entry in `goals.json` with the folder path and an optional profile under `knowledge`. For example:
+Open the project picker, choose **Add project**, enter the absolute path to an existing folder, and submit. The project appears in the picker. Select it when you're ready to use it. Repeated submissions reuse the existing entry. Registration errors appear in the form without disturbing your current task.
 
-```json
-{
-  "my_project": {
-    "keywords": ["my project"],
-    "folders": ["C:/Code/my-project"],
-    "profile": ""
-  }
-}
-```
+Voices stores registrations in the local `goals.json`. Use `goals.example.json` as a template to add optional keywords and a profile under `knowledge`. If `goals.json` is absent, Voices reads legacy `projects.json` and preserves its entries when you add a new project. A malformed registry must be repaired before registration can resume.
 
-Click **Refresh options** in Voices to see the folder. Use **General chat** for a conversation without project tools. Add a Markdown file named `p_<voice>.md` under `profiles` to add an option to the **Voice** menu.
+Use **General chat** for a conversation without project tools. Add a Markdown file named `p_<voice>.md` under `profiles` to add an option to the **Voice** menu.
+
+Structured file tools, Git views and indexed context hide credential files, private directories, links and junctions. Only the three environment templates `.env.example`, `.env.sample` and `.env.template` are visible. Top-level generated folders such as `build` are hidden. A nested `build` is visible unless Git ignores it. When Git is unavailable, the name and path protections still apply and nested source folders remain visible. Approved local shell commands run with the permissions described below.
 
 ## Run a task
 
@@ -91,7 +85,7 @@ $voicesFixture
 .\.venv\Scripts\python.exe server.py
 ```
 
-Add the printed scratch path as a project in your local `goals.json` using the setup example. Open http://127.0.0.1:5500, click **Refresh options**, then select the scratch project, an available Gemini model, and **Edit files**. Send:
+Open http://127.0.0.1:5500 and use **Add project** to register the printed scratch path. Select the scratch project, an available Gemini model, and **Edit files**. Send:
 
 > Find where task limits are defined and add a new `VOICES_FOO` env var with a unit test, then run the tests. Run the same test command a second time to verify the saved approval.
 

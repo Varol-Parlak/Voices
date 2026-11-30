@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import tempfile
 import time
 from pathlib import Path
@@ -9,6 +10,7 @@ from uuid import UUID
 
 from flask import Flask, Response, jsonify, request
 
+from project_registry import configured_folders, register_project
 from prompts import build_system_prompt
 from providers import model_catalog
 from tasks import TERMINAL, Tasks
@@ -18,8 +20,6 @@ PROFILES = BASE_DIR / "profiles"
 
 
 def project_options():
-    from context import configured_folders
-
     return configured_folders()
 
 
@@ -63,6 +63,17 @@ def create_app(database=None, *, permissions=None):
     def options():
         return jsonify(models=model_catalog(), projects=project_options(), voices=list(voice_options()),
                        gemini_configured=bool(os.getenv("GEMINI_API_KEY")))
+
+    @app.post("/api/projects")
+    def add_project():
+        data = request.get_json()
+        if not isinstance(data, dict):
+            raise ValueError("Send the project folder as an object.")
+        try:
+            path, goal, created = register_project(data.get("path"))
+        except (OSError, sqlite3.Error):
+            return jsonify(error="Could not save the local project registry. Check its permissions."), 500
+        return jsonify(path=path, goal=goal), 201 if created else 200
 
     @app.get("/api/tasks")
     def listing():

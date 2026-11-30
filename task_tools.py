@@ -14,45 +14,18 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from itertools import batched
 
 from command_policy import working_directory_command
 from edit_tools import apply_edit, normalize_newlines
 from git_tools import git_result
 from search_tools import glob_result, grep_result
 from process_tools import scrub_environment
+from project_paths import APP_DATA, ProjectPaths, resolve_path
 from task_runtime import CommandOutput
 from tool_registry import Param, ToolSpec, normalize_object
 
-APP_DATA = Path(__file__).resolve().parent
-EXCLUDED = {".git", ".venv", "venv", "env", "node_modules", "__pycache__", "dist", "build",
-            ".aws", ".ssh", ".codex", ".agents", ".next", ".pytest_cache", ".mypy_cache",
-            "coverage", "target", ".dart_tool", ".gradle"}
-PRIVATE_APP_PATHS = {"memory", "profiles", "temp", "projects_cache.json"}
 MAX_FILE = 512_000
-
-
-def visible(path):
-    return not any(
-        part.casefold() in EXCLUDED or part.casefold().startswith(".env")
-        or part.casefold().endswith((".pem", ".key", ".pfx", ".p12"))
-        or part.casefold() == "credentials.json" or part.casefold().startswith("secrets.")
-        for part in path.parts
-    )
-
-
-def resolve_path(root, value):
-    path = Path(value)
-    if path.anchor or ".." in path.parts or any(":" in part for part in path.parts):
-        raise ValueError("Use a path relative to the selected project.")
-    resolved = (root / path).resolve()
-    if not resolved.is_relative_to(root) or not visible(path) or not visible(resolved.relative_to(root)):
-        raise ValueError("Path is outside the project or protected.")
-    for candidate in (root / path, resolved):
-        if candidate.is_relative_to(APP_DATA):
-            relative = candidate.relative_to(APP_DATA)
-            if relative.parts and relative.parts[0].casefold() in PRIVATE_APP_PATHS:
-                raise ValueError("Voices application data is protected.")
-    return resolved
 
 
 def read_bytes(path):
@@ -151,20 +124,26 @@ def schemas(mode):
     return [spec.schema() for spec in SPECS.values() if mode in spec.modes]
 
 
-def validate(root, mode, name, args):
+def prepare_call(root, mode, name, args, checkpoint):
     spec = SPECS.get(name)
     if spec is None or mode not in spec.modes:
         raise ValueError("Tool is unavailable in this permission mode.")
     normalized = normalize_object(spec.params, args)
     if name == "update_plan" and sum(item["status"] == "in_progress" for item in normalized["plan"]) > 1:
         raise ValueError("At most one plan step may be in_progress.")
+    policy, path = None, None
     if "path" in normalized:
-        resolve_path(root, normalized["path"])
-    return normalized
+        policy = ProjectPaths(root, checkpoint)
+        path = policy.resolve(normalized["path"])
+    return normalized, path, policy
+
+
+def validate(root, mode, name, args):
+    return prepare_call(root, mode, name, args, lambda: None)[0]
 
 
 def execute(root, mode, name, args, approved, emit, checkpoint, output_limit, reads=None):
-    args = validate(root, mode, name, args)
+    args, path, policy = prepare_call(root, mode, name, args, checkpoint)
     if name in APPROVED and not approved:
         raise ValueError("This action requires approval.")
     checkpoint()
@@ -174,22 +153,17 @@ def execute(root, mode, name, args, approved, emit, checkpoint, output_limit, re
         return {"ok": True}
     if name.startswith("git_"):
         return git_result(root, name, args, checkpoint, output_limit)
-    path = resolve_path(root, args["path"])
     if name == "glob":
-        return glob_result(root, path, args["pattern"], checkpoint)
+        return glob_result(root, path, args["pattern"], checkpoint, policy=policy)
     if name == "grep":
-        return grep_result(root, path, args, checkpoint, output_limit)
+        return grep_result(root, path, args, checkpoint, output_limit, policy=policy)
     if name == "list_files":
         entries = []
-        for entry in path.iterdir():
-            checkpoint()
-            try:
-                resolve_path(root, str(entry.relative_to(root)))
-            except (ValueError, OSError):
-                continue
-            if len(entries) == 300:
-                return {"entries": sorted(entries), "truncated": True}
-            entries.append(entry.name + ("/" if entry.is_dir() else ""))
+        for batch in batched(path.iterdir(), 256):
+            for entry in policy.candidates(p.relative_to(root) for p in batch).values():
+                if len(entries) == 300:
+                    return {"entries": sorted(entries), "truncated": True}
+                entries.append(entry.name + ("/" if entry.is_dir() else ""))
         return {"entries": sorted(entries), "truncated": False}
     if name == "read_file":
         result = read_file(root, path, args, output_limit)
