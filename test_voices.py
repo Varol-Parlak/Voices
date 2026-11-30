@@ -308,7 +308,7 @@ class VoicesTests(unittest.TestCase):
         call = {"name": "read_file", "arguments": {"path": "sample.txt"}}
         with patch("tasks.request_turn", side_effect=[self.turn(), self.turn([call]), self.turn()]) as model:
             self.wait_for(self.start(conversation=conversation, prompt="prior " * 200), "completed")
-            with patch("tasks.CONTEXT_CHARS", 800):
+            with patch.dict("os.environ", {"VOICES_MAX_CONTEXT_CHARS": "800"}):
                 self.wait_for(self.start(conversation=conversation), "completed")
         messages = model.call_args.args[3]
         self.assertEqual([message["role"] for message in messages], ["user", "assistant", "tool"])

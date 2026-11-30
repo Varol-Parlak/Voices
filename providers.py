@@ -5,6 +5,7 @@ import json
 import random
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 
 import httpx
 import ollama
@@ -23,6 +24,9 @@ FLEX_RETRY_CODES = (429, 503)
 class ModelTurn:
     message: dict
     calls: list[dict]
+    usage: dict | None = None
+    truncated: bool = False
+    partial_call: bool = False
 
 
 def model_catalog():
@@ -39,15 +43,16 @@ def model_catalog():
     return {"ollama": local, "gemini": gemini if os.getenv("GEMINI_API_KEY") else []}
 
 
-def request_turn(provider, model, system, messages, tools, emit, checkpoint, max_output, *, flex=False):
+def request_turn(provider, model, system, messages, tools, emit, checkpoint, max_output, *, flex=False,
+                 num_ctx=16384, thinking=None):
     if provider == "gemini":
-        return _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, flex=flex)
+        return _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, flex=flex, thinking=thinking)
     if provider == "ollama":
-        return _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output)
+        return _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, num_ctx=num_ctx)
     raise ValueError("Unknown model provider.")
 
 
-def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output):
+def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *, num_ctx=16384):
     client = ollama.Client(host=OLLAMA_URL, timeout=90)
     try:
         metadata = client.show(model)
@@ -58,14 +63,18 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output):
         stream = client.chat(
             model=model, messages=[{"role": "system", "content": system}, *messages],
             tools=[{"type": "function", "function": tool} for tool in tools] or None,
-            stream=True, options={"num_predict": max_output},
+            stream=True, options={"num_predict": max_output, "num_ctx": num_ctx},
         )
         text = []
         thinking = []
         calls = []
+        usage = None
+        truncated = False
         with stream:
             for chunk in stream:
                 checkpoint()
+                if getattr(chunk, "done", False):
+                    usage = normalized_usage(chunk, {"input": "prompt_eval_count", "output": "eval_count"})
                 if chunk.message.content:
                     text.append(chunk.message.content)
                     emit("text", {"text": chunk.message.content})
@@ -73,8 +82,7 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output):
                     thinking.append(chunk.message.thinking)
                 for call in chunk.message.tool_calls or []:
                     calls.append(call.model_dump(mode="json", exclude_none=True))
-                if chunk.done_reason == "length":
-                    raise ValueError("Model output limit reached.")
+                truncated |= getattr(chunk, "done_reason", None) == "length"
     except (OSError, httpx.HTTPError) as exc:
         raise ValueError("Could not reach local Ollama. Start Ollama and try again.") from exc
     except ollama.ResponseError as exc:
@@ -86,10 +94,10 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output):
         message["tool_calls"] = calls
         if thinking:
             message["thinking"] = "".join(thinking)
-    return ModelTurn(message, [call["function"] for call in calls])
+    return ModelTurn(message, [call["function"] for call in calls], usage, truncated)
 
 
-def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *, flex):
+def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *, flex, thinking=None):
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise ValueError("Set GEMINI_API_KEY on the server to use Gemini.")
@@ -106,6 +114,12 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *
         if "service_tier" not in types.GenerateContentConfig.model_fields:
             raise ValueError("Gemini Flex requires google-genai 1.70 or newer. Update the requirements and restart Voices.")
         flex_options = {"service_tier": "flex", "http_options": {"timeout": FLEX_TIMEOUT_MS}}
+    if thinking is not None:
+        _, _, supports_thinking = model_limits("gemini", model)
+        if supports_thinking is not False:
+            field = "thinking_level" if isinstance(thinking, str) else "thinking_budget"
+            value = thinking.upper() if isinstance(thinking, str) else thinking
+            flex_options["thinking_config"] = types.ThinkingConfig(**{field: value})
     config = types.GenerateContentConfig(
         system_instruction=system, max_output_tokens=max_output,
         tools=[types.Tool(function_declarations=declarations)] if declarations else None,
@@ -140,6 +154,8 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *
             raise ValueError("Gemini rate or quota limit reached. Check your Google API project.") from exc
         if exc.code in (401, 403):
             raise ValueError("Gemini credentials or model access were rejected.") from exc
+        if exc.code == 400 and "thinking_config" in flex_options:
+            raise ValueError("Gemini rejected VOICES_GEMINI_THINKING. Choose a setting supported by this model.") from exc
         if flex and exc.code in (400, 404):
             raise ValueError(f"Gemini rejected the Flex request (HTTP {exc.code}). "
                              "Check whether the model and API project support Flex and any requested tools.") from exc
@@ -161,26 +177,41 @@ def _read_gemini_stream(client, model, contents, config, emit, checkpoint, flex)
     # Keep native parts, including thought signatures, for subsequent tool rounds.
     parts = []
     calls = []
-    finished = False
+    finished = truncated = partial_call = False
+    usage = None
     stream = client.models.generate_content_stream(model=model, contents=contents, config=config)
     for chunk in stream:
         checkpoint()
+        metadata = getattr(chunk, "usage_metadata", None)
+        if metadata is not None:
+            usage = normalized_usage(metadata, {
+                "input": "prompt_token_count", "output": "candidates_token_count",
+                "thoughts": "thoughts_token_count", "cached": "cached_content_token_count",
+                "total": "total_token_count",
+            })
+            tool_input = getattr(metadata, "tool_use_prompt_token_count", None)
+            if type(tool_input) is int and tool_input >= 0:
+                usage["input"] += tool_input
         for candidate in chunk.candidates or []:
-            if candidate.finish_reason == "MAX_TOKENS":
-                raise ValueError("Model output limit reached.")
-            if candidate.finish_reason and candidate.finish_reason not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
+            truncated |= candidate.finish_reason == "MAX_TOKENS"
+            if candidate.finish_reason and candidate.finish_reason not in ("STOP", "FINISH_REASON_UNSPECIFIED", "MAX_TOKENS"):
                 raise ValueError(f"Gemini stopped with {candidate.finish_reason}.")
             finished = finished or candidate.finish_reason == "STOP"
             for part in candidate.content.parts or [] if candidate.content else []:
+                function = part.function_call
+                if function and (not function.name or getattr(function, "will_continue", False)
+                                 or getattr(function, "partial_args", None)):
+                    partial_call = True
+                    continue
                 parts.append(part)
                 if not flex and part.text and not part.thought:
                     emit("text", {"text": part.text})
                 if part.function_call:
                     calls.append(part.function_call.model_dump(mode="json", exclude_none=True))
     checkpoint()
-    if not parts:
+    if not parts and not (truncated or partial_call):
         raise ValueError("Gemini returned no response.")
-    if flex and not finished:
+    if flex and not (finished or truncated or partial_call):
         raise ValueError("Gemini Flex ended before returning a complete response.")
     message = types.Content(role="model", parts=parts).model_dump(mode="json", exclude_none=True)
     if flex:
@@ -188,7 +219,7 @@ def _read_gemini_stream(client, model, contents, config, emit, checkpoint, flex)
         text = "".join(part.text for part in parts if part.text and not part.thought)
         if text:
             emit("text", {"text": text})
-    return ModelTurn(message, calls)
+    return ModelTurn(message, calls, usage, truncated or partial_call, partial_call)
 
 
 def user_message(provider, text, role="user"):
@@ -208,3 +239,93 @@ def tool_messages(provider, calls, results):
         return [{"role": "user", "parts": parts}]
     return [{"role": "tool", "tool_name": call["name"], "content": json.dumps(result)}
             for call, result in zip(calls, results, strict=True)]
+
+
+def normalized_usage(data, fields):
+    values = {}
+    for key, field in fields.items():
+        value = getattr(data, field, None)
+        if type(value) is int and value >= 0:
+            values[key] = value
+    for key in ("input", "output", "thoughts", "cached"):
+        values.setdefault(key, 0)
+    values.setdefault("total", values["input"] + values["output"] + values["thoughts"])
+    return values
+
+
+def model_limits(provider, model):
+    key = os.getenv("GEMINI_API_KEY")
+    return _gemini_model_limits(model, key) if provider == "gemini" and key else (None, None, None)
+
+
+@lru_cache(maxsize=64)
+def _gemini_model_limits(model, key):
+    from google import genai
+    from google.genai import errors, types
+
+    try:
+        with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=3000)) as client:
+            found = client.models.get(model=model)
+    except (errors.APIError, OSError, httpx.HTTPError, ValueError):
+        return None, None, None
+
+    def token_limit(field):
+        value = getattr(found, field, None)
+        return value if type(value) is int and value > 0 else None
+
+    thinking = getattr(found, "thinking", None)
+    return token_limit("input_token_limit"), token_limit("output_token_limit"), (
+        thinking if type(thinking) is bool else None)
+
+
+def message_text(provider, message):
+    if provider == "gemini":
+        return "".join(part.get("text") or "" for part in message.get("parts", []) if not part.get("thought"))
+    return message.get("content") or ""
+
+
+def clear_tool_results(provider, messages, upto, keep_last):
+    model_role = "model" if provider == "gemini" else "assistant"
+
+    def calls(message):
+        if provider == "gemini":
+            return [part["function_call"] for part in message.get("parts", []) if "function_call" in part]
+        return [call.get("function", {}) for call in message.get("tool_calls", [])]
+
+    rounds = [index for index, item in enumerate(messages) if item.get("role") == model_role and calls(item)]
+    cut = rounds[-keep_last] if keep_last and len(rounds) > keep_last else len(messages) if not keep_last else upto
+    if cut <= upto:
+        return messages, upto
+    output = list(messages)
+    current = []
+    index_in_round = 0
+    for index in range(upto, cut):
+        item = messages[index]
+        if item.get("role") == model_role:
+            current, index_in_round = calls(item), 0
+        elif provider == "ollama" and item.get("role") == "tool":
+            call = current[index_in_round] if index_in_round < len(current) else {}
+            output[index] = {**item, "content": json.dumps(cleared_result(item.get("tool_name"), call))}
+            index_in_round += 1
+        elif provider == "gemini" and any("function_response" in part for part in item.get("parts", [])):
+            parts = []
+            for part in item["parts"]:
+                if "function_response" in part:
+                    response = part["function_response"]
+                    call = current[index_in_round] if index_in_round < len(current) else {}
+                    part = {**part, "function_response": {
+                        **response, "response": cleared_result(response.get("name"), call)
+                    }}
+                    index_in_round += 1
+                parts.append(part)
+            output[index] = {**item, "parts": parts}
+    return output, cut
+
+
+def cleared_result(name, call):
+    args = call.get("args", call.get("arguments", {}))
+    if isinstance(args, dict):
+        args = {key: value[:200] if isinstance(value, str) else value
+                for key, value in args.items() if isinstance(value, (str, int, bool))}
+    return {"cleared": True, "tool": name, "args": args,
+            "note": "Old result cleared to save context. Re-run the tool if needed."}

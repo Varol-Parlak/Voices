@@ -1,7 +1,6 @@
 """SQLite task state and a worker that can continue from a saved tool boundary."""
 
 import json
-import os
 import sqlite3
 import threading
 import time
@@ -9,16 +8,13 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from providers import request_turn, tool_messages, user_message
+from limits import LimitReached, Limits
+from providers import model_limits, request_turn, tool_messages, user_message
+from task_runtime import charged, check_repetition, check_token_limit, model_output
 from task_tools import APPROVED, execute, restore_file, schemas, undo_path, validate
 
 TERMINAL = {"cancelled", "interrupted", "completed", "failed"}
 FILE_MUTATIONS = {"edit_file", "delete_file"}
-MAX_ROUNDS = int(os.getenv("VOICES_MAX_ROUNDS", "12"))
-MAX_SECONDS = int(os.getenv("VOICES_MAX_SECONDS", "600"))
-MAX_OUTPUT = int(os.getenv("VOICES_MAX_OUTPUT_TOKENS", "4096"))
-TOOL_OUTPUT = int(os.getenv("VOICES_MAX_TOOL_CHARS", "12000"))
-CONTEXT_CHARS = int(os.getenv("VOICES_MAX_CONTEXT_CHARS", "48000"))
 TRANSITIONS = {
     "queued": {"running", "cancelled", "interrupted"},
     "running": {"waiting", "cancelling", "interrupted", "completed", "failed"},
@@ -117,6 +113,7 @@ class Tasks:
         result["voice"] = data.get("voice") or ""
         result["use_context"] = bool(data.get("use_context", True))
         result["flex"] = data.get("flex", False)
+        result["usage"] = data.get("usage", {})
         if row["status"] == "waiting":
             result["approval"] = data["pending"][0]
         result["undo_available"] = row["status"] in TERMINAL and bool(data.get("undo_files"))
@@ -152,7 +149,9 @@ class Tasks:
                 previous = json.loads(row["data"])
                 if previous["project"] == config["project"] and previous["provider"] == provider:
                     history.extend([user_message(provider, previous["prompt"][:1600]),
-                                    user_message(provider, previous["answer"][:1600], "assistant")])
+                                    user_message(provider, previous["answer"][:1600] + (
+                                        "\nFiles changed: " + ", ".join(previous.get("changed", []))[:800]
+                                        if previous.get("changed") else ""), "assistant")])
             data = {**config, "history": history, "messages": [user_message(provider, config["prompt"])],
                     "pending": [], "finished": [], "changed": [], "round": 0, "answer": ""}
             now = time.time()
@@ -194,6 +193,8 @@ class Tasks:
             if data.get("undo_started"):
                 raise ValueError("This task's changes have been undone or undo is in progress. Start a new task.")
             data.pop("remaining_seconds", None)
+            data["run_round_start"] = data.get("round", 0)
+            data["run_token_start"] = charged(data.get("usage", {}))
             self._save(db, task, data)
             self._status(db, task, "queued")
         self._launch(task)
@@ -236,9 +237,9 @@ class Tasks:
                 self._persist(task, data, "undo", {"path": relative})
             return {"restored": restored}
 
-    def _execute_file(self, data, root, mode, name, args, decision, emit, checkpoint):
+    def _execute_file(self, data, root, mode, name, args, decision, emit, checkpoint, output_limit):
         with self.file_lock:
-            result = execute(root, mode, name, args, decision, emit, checkpoint, TOOL_OUTPUT)
+            result = execute(root, mode, name, args, decision, emit, checkpoint, output_limit)
             change = result.pop("_undo")
             relative = result["changed"]
             records = data.setdefault("undo_files", {})
@@ -272,6 +273,9 @@ class Tasks:
             status = self._run(task, data, emit, check_cancelled)
         except Cancelled:
             status = "cancelled"
+        except LimitReached as exc:
+            emit("error", {"message": f"{exc} Continue grants a fresh allowance."})
+            status = "interrupted"
         except (ValueError, OSError) as exc:
             emit("error", {"message": str(exc)})
             status = "failed"
@@ -291,17 +295,24 @@ class Tasks:
                         self._event(db, task, "summary", {"changed": data["changed"]})
 
     def _run(self, task, data, emit, check_cancelled):
-        end = time.monotonic() + data.get("remaining_seconds", MAX_SECONDS)
+        provider, model = data["provider"], data["model"]
+        input_limit, output_limit, _ = model_limits(provider, model)
+        limits = Limits.load(provider, input_limit, output_limit)
+        remaining = data.get("remaining_seconds", limits.seconds)
+        end = time.monotonic() + remaining
+        previous_elapsed = data.get("elapsed", 0)
+
+        def elapsed():
+            return previous_elapsed + max(0, remaining - (end - time.monotonic()))
 
         def checkpoint():
             check_cancelled()
             if time.monotonic() >= end:
-                raise TimeoutError("Task time limit reached.")
+                raise LimitReached("Task time limit reached.")
 
         root = Path(data["project"]).resolve() if data["project"] else None
         if root and (str(root) != data["project"] or not root.is_dir()):
             raise ValueError("The selected project folder has moved or is unavailable.")
-        provider = data["provider"]
         flex = provider == "gemini" and data.get("flex", False)
         mode = data["mode"]
         available = schemas(mode) if root else []
@@ -323,8 +334,26 @@ class Tasks:
                 emit("notice", {"message": "Project retrieval is unavailable. File tools can still inspect the project."})
             data["context_loaded"] = True
             self._persist(task, data)
+        def invoke(system, messages, tools, callback):
+            nonlocal end
+            kwargs = {"thinking": limits.thinking} if limits.thinking is not None else {}
+            if provider == "ollama":
+                kwargs["num_ctx"] = limits.ollama_ctx
+            checkpoint()
+            started = time.monotonic()
+            try:
+                return request_turn(provider, model, system, messages, tools, callback,
+                                    check_cancelled if flex else checkpoint, limits.output,
+                                    **({"flex": True} if flex else {}), **kwargs)
+            finally:
+                if flex:
+                    end += time.monotonic() - started
+
         while True:
             checkpoint()
+            check_token_limit(data, limits)
+            if data.pop("final_ready", False):
+                return "completed"
             while data["pending"]:
                 action = data["pending"][0]
                 call = action["call"]
@@ -345,6 +374,7 @@ class Tasks:
                                 if self._row(db, task)["status"] == "cancelling":
                                     raise Cancelled()
                                 data["remaining_seconds"] = max(0, end - time.monotonic())
+                                data["elapsed"] = elapsed()
                                 self._save(db, task, data)
                                 self._status(db, task, "waiting")
                                 self._event(db, task, "approval", action)
@@ -356,74 +386,49 @@ class Tasks:
                             self._persist(task, data, "tool_started", action)
                             if name in FILE_MUTATIONS:
                                 result = self._execute_file(
-                                    data, root, mode, name, args, action.get("decision"), emit, checkpoint
+                                    data, root, mode, name, args, action.get("decision"), emit, checkpoint, limits.tool_chars
                                 )
                             else:
                                 result = execute(root, mode, name, args, action.get("decision"),
-                                                 emit, checkpoint, TOOL_OUTPUT)
+                                                 emit, checkpoint, limits.tool_chars)
                     except (ValueError, OSError) as exc:
-                        if type(exc) is TimeoutError:
-                            raise
                         result = {"error": str(exc)}
+                repeated = check_repetition(data, name, args, result)
                 if result.get("changed") and result["changed"] not in data["changed"]:
                     data["changed"].append(result["changed"])
                 data["finished"].append({"call": call, "result": result})
                 data["pending"].pop(0)
                 self._persist(task, data, "tool_result", {"name": name, "id": action["id"], **result})
+                if repeated:
+                    raise ValueError(f"The model repeated {name} six times with identical results.")
                 checkpoint()
             if data["finished"]:
                 finished = data["finished"]
                 results = []
                 for item in finished:
                     result = item["result"]
-                    if len(json.dumps(result, ensure_ascii=False)) > TOOL_OUTPUT:
-                        result = {"truncated": True, "preview": json.dumps(result, ensure_ascii=False)[:TOOL_OUTPUT],
-                                  **{key: result[key] for key in ("exit_code", "changed") if key in result}}
+                    if len(json.dumps(result, ensure_ascii=False)) > limits.tool_chars:
+                        result = {"truncated": True, "preview": json.dumps(result, ensure_ascii=False)[:limits.tool_chars],
+                                  **{key: result[key] for key in ("exit_code", "changed", "start_line", "end_line", "next_start_line",
+                                                        "total_lines", "next_offset", "count") if key in result}}
                     results.append(result)
                 data["messages"].extend(tool_messages(
                     provider, [item["call"] for item in finished], results,
                 ))
                 data["finished"] = []
                 self._persist(task, data)
-            if data["round"] >= MAX_ROUNDS:
-                raise ValueError("Task reached its tool round limit.")
-            messages = data["messages"]
-            used = len(json.dumps(messages, ensure_ascii=False)) + len(data["system"])
-            if used > CONTEXT_CHARS:
-                raise ValueError("Task reached its context limit. Start a follow-up with a narrower request.")
-            # Add whole earlier exchanges newest first. The active tool sequence stays intact.
-            history = data.get("history", [])
-            selected = []
-            for index in range(len(history) - 2, -1, -2):
-                pair = history[index:index + 2]
-                used += len(json.dumps(pair, ensure_ascii=False))
-                if used > CONTEXT_CHARS:
-                    break
-                selected[0:0] = pair
-
-            answer = []
-
-            def model_event(kind, payload):
-                if kind == "text":
-                    answer.append(payload["text"])
-                emit(kind, payload)
-
-            emit("turn", {})
-            if flex:
-                checkpoint()
-                started = time.monotonic()
-                turn = request_turn(provider, data["model"], data["system"], selected + messages,
-                                    available, model_event, check_cancelled, MAX_OUTPUT, flex=True)
-                # Flex requests have a separate timeout and can outlast the task's tool budget.
-                end += time.monotonic() - started
-                checkpoint()
-            else:
-                turn = request_turn(provider, data["model"], data["system"], selected + messages,
-                                    available, model_event, checkpoint, MAX_OUTPUT)
+            if data["round"] - data.get("run_round_start", 0) >= limits.rounds:
+                raise LimitReached("Task tool round limit reached.")
+            turn, answer = model_output(data, limits, available, invoke, emit,
+                                        lambda: self._persist(task, data), elapsed)
+            data["elapsed"] = elapsed()
             data["messages"].append(turn.message)
             data["round"] += 1
             if not turn.calls:
-                data["answer"] = "".join(answer)
+                data["answer"] = answer
+                data["final_ready"] = True
+                check_token_limit(data, limits)
+                data.pop("final_ready", None)
                 return "completed"
             if not available:
                 raise ValueError("Tools require a selected project.")

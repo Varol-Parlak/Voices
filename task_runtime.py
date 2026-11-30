@@ -1,0 +1,163 @@
+"""Model requests, accounting and context maintenance for an active task."""
+
+import hashlib
+import json
+
+from context_budget import (SUMMARY_SYSTEM, clear_old, measure, selected_request,
+                            summarized_messages, summary_request)
+from limits import LimitReached
+from providers import message_text, user_message
+
+USAGE_KEYS = ("input", "output", "thoughts", "cached", "total")
+
+
+def charged(usage):
+    return max(0, usage.get("input", 0) - usage.get("cached", 0)) + usage.get("output", 0) + usage.get("thoughts", 0)
+
+
+def check_token_limit(data, limits):
+    consumed = charged(data.get("usage", {})) - data.get("run_token_start", 0)
+    if limits.total and consumed >= limits.total:
+        raise LimitReached("Task token budget reached.")
+
+
+def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
+    usage = data.setdefault("usage", {})
+    observed = turn.usage or {}
+    for key in USAGE_KEYS:
+        usage[key] = usage.get(key, 0) + observed.get(key, 0)
+    if calibrate and observed.get("input", 0):
+        usage["last_input"] = observed["input"]
+        usage["last_chars"] = size.chars
+    data["model_turns"] = data.get("model_turns", 0) + 1
+    emit("usage", {"round": data["round"], "turn": data["model_turns"],
+                   "total": {key: usage[key] for key in USAGE_KEYS},
+                   "context": {"used": observed.get("input") or size.tokens, "window": limits.context},
+                   "elapsed": round(elapsed, 1)})
+
+
+def fit_context(data, limits, tools, invoke, emit, persist, elapsed):
+    messages, size = selected_request(data, limits, tools)
+    if size.exceeds(0.60) and len(data["messages"]) > 1:
+        previous = data.get("cleared_upto", 0)
+        clear_old(data, limits, tools, 6)
+        if data.get("cleared_upto", 0) != previous:
+            persist()
+        messages, size = selected_request(data, limits, tools)
+    if size.exceeds(0.80) and len(data["messages"]) > 2:
+        old_size = size
+        try:
+            summary_messages = summary_request(data, limits)
+            turn = invoke(SUMMARY_SYSTEM, summary_messages, [], lambda *_: None)
+            size = measure(SUMMARY_SYSTEM, summary_messages, [], limits, data.get("usage", {}))
+            record_usage(data, turn, size, limits, emit, elapsed(), calibrate=False)
+            summary = message_text(data["provider"], turn.message)
+            if not summary.strip() or turn.truncated:
+                raise ValueError("No complete handoff summary was returned.")
+        except (ValueError, OSError):
+            clear_old(data, limits, tools, 2)
+        else:
+            data["messages"] = summarized_messages(data, summary)
+            data["history"] = []
+            data["cleared_upto"] = 0
+            data["compactions"] = data.get("compactions", 0) + 1
+            for key in ("last_input", "last_chars"):
+                data.get("usage", {}).pop(key, None)
+            messages, size = selected_request(data, limits, tools)
+            emit("notice", {"message": f"Context compacted: ~{old_size.tokens} -> ~{size.tokens} tokens."})
+        persist()
+        messages, size = selected_request(data, limits, tools)
+        check_token_limit(data, limits)
+    if size.exceeds(0.95):
+        raise ValueError("Task reached 95% of its context window after compaction. Start a narrower follow-up.")
+    return messages, size
+
+
+def model_output(data, limits, tools, invoke, emit, persist, elapsed):
+    answer = []
+
+    def model_event(kind, payload):
+        if kind == "text":
+            answer.append(payload["text"])
+        emit(kind, payload)
+
+    if not data.get("output_retries"):
+        emit("turn", {})
+    while True:
+        messages, size = fit_context(data, limits, tools, invoke, emit, persist, elapsed)
+        turn = invoke(data["system"], messages, tools, model_event)
+        record_usage(data, turn, size, limits, emit, elapsed())
+        # Complete calls remain usable if surrounding prose was cut off.
+        if not turn.truncated or turn.calls:
+            data.pop("output_retries", None)
+            return turn, "".join(answer) or message_text(data["provider"], turn.message)
+        retries = data.get("output_retries", 0)
+        if retries >= 3:
+            thoughts = (turn.usage or {}).get("thoughts", 0)
+            raise ValueError(f"Model output remained truncated after 3 retries ({thoughts} thinking tokens in the last response).")
+        data["output_retries"] = retries + 1
+        if message_text(data["provider"], turn.message):
+            data["messages"].append(turn.message)
+        nudge = ("Your tool call was cut off. Retry it with smaller arguments or smaller edits."
+                 if turn.partial_call else "Your output was cut off at the token limit. Continue from where you stopped.")
+        data["messages"].append(user_message(data["provider"], nudge))
+        persist()
+        check_token_limit(data, limits)
+
+
+def check_repetition(data, name, args, result):
+    def fingerprint(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    identity = [fingerprint([name, args]), fingerprint(result)]
+    history = data.setdefault("recent_calls", [])
+    history.append(identity)
+    del history[:-12]
+    count = 0
+    for previous in reversed(history):
+        if previous != identity:
+            break
+        count += 1
+    if count == 3:
+        result["warning"] = "This tool returned the same result three times. Change your approach."
+    return count >= 6
+
+
+class CommandOutput:
+    def __init__(self, limit):
+        self.head_limit = limit // 4
+        self.tail_limit = limit - self.head_limit
+        self.head = []
+        self.tail = []
+        self.head_size = self.tail_size = self.total = 0
+
+    def add(self, stream, text):
+        self.total += len(text)
+        head = text[:max(0, self.head_limit - self.head_size)]
+        if head:
+            self.head.append((stream, head))
+            self.head_size += len(head)
+        tail = text[len(head):]
+        if tail:
+            self.tail.append((stream, tail))
+            self.tail_size += len(tail)
+        while self.tail_size > self.tail_limit:
+            label, chunk = self.tail[0]
+            cut = min(len(chunk), self.tail_size - self.tail_limit)
+            self.tail_size -= cut
+            if cut == len(chunk):
+                self.tail.pop(0)
+            else:
+                self.tail[0] = (label, chunk[cut:])
+
+    def result(self):
+        output = {"stdout": [], "stderr": []}
+        omitted = self.total - self.head_size - self.tail_size
+        for stream, text in self.head:
+            output[stream].append(text)
+        if omitted:
+            label = self.tail[0][0] if self.tail else "stdout"
+            output[label].append(f"\n[... {omitted} characters omitted ...]\n")
+        for stream, text in self.tail:
+            output[stream].append(text)
+        return {stream: "".join(chunks) for stream, chunks in output.items()}, bool(omitted)

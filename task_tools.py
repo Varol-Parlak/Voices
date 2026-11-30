@@ -18,6 +18,7 @@ from pathlib import Path
 
 from git_tools import git_result
 from search_tools import glob_result, grep_result
+from task_runtime import CommandOutput
 from tool_registry import Param, ToolSpec, normalize_object
 
 APP_DATA = Path(__file__).resolve().parent
@@ -364,9 +365,8 @@ def run_command(root, command, emit, checkpoint, limit):
     for label, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
         threading.Thread(target=pump, args=(label, pipe), daemon=True).start()
     finished = 0
-    output = {"stdout": "", "stderr": ""}
-    remaining = limit
-    truncated = False
+    model_output = CommandOutput(max(1, limit - 150))
+    remaining = 200_000
     try:
         while finished < 2 or process.poll() is None:
             checkpoint()
@@ -377,12 +377,11 @@ def run_command(root, command, emit, checkpoint, limit):
             if chunk is None:
                 finished += 1
                 continue
+            model_output.add(label, chunk)
             saved = chunk[:remaining]
             if saved:
-                output[label] += saved
                 emit("command_output", {"stream": label, "text": saved})
                 remaining -= len(saved)
-            truncated |= len(saved) < len(chunk)
     except BaseException:
         if job is not None:
             job.Close()
@@ -398,4 +397,5 @@ def run_command(root, command, emit, checkpoint, limit):
         stopping.set()
         if job is not None:
             job.Close()
+    output, truncated = model_output.result()
     return {**output, "exit_code": process.returncode, "truncated": truncated}
