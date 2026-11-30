@@ -243,7 +243,7 @@ class VoicesTests(unittest.TestCase):
             data = json.loads(store._row(db, task)["data"])
             data["messages"].append({"role": "assistant", "content": ""})
             data["pending"] = [{"id": "action", "call": call, "directory": str(self.root),
-                                "decision": True, "started": True}]
+                                "decision": True, "started": True, "auto": {"reason": "rule: echo example (project)"}}]
             store._save(db, task, data)
             store._status(db, task, "running")
         restarted = create_app(database).test_client()

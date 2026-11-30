@@ -8,10 +8,11 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from command_policy import Permissions, evaluate, label, risk_flags, suggest_rule
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, user_message
 from task_runtime import charged, check_repetition, check_token_limit, model_output
-from task_tools import APPROVED, execute, restore_file, schemas, undo_path, validate
+from task_tools import APP_DATA, APPROVED, execute, restore_file, schemas, undo_path, validate
 
 TERMINAL = {"cancelled", "interrupted", "completed", "failed"}
 FILE_MUTATIONS = {"edit_file", "delete_file"}
@@ -30,8 +31,9 @@ class Cancelled(Exception):
 
 
 class Tasks:
-    def __init__(self, database):
+    def __init__(self, database, permissions=None):
         self.database = Path(database)
+        self.permissions = Permissions(permissions or APP_DATA / "memory" / "permissions.json")
         self.file_lock = threading.Lock()
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with self.transaction() as db:
@@ -164,13 +166,29 @@ class Tasks:
     def _launch(self, task):
         threading.Thread(target=self._work, args=(task,), daemon=True).start()
 
-    def decide(self, task, action, approved):
+    def decide(self, task, action, approved, remember=None):
         with self.transaction() as db:
             row = self._row(db, task)
             data = json.loads(row["data"])
             if row["status"] != "waiting" or data["pending"][0]["id"] != action:
                 raise ValueError("This approval is no longer pending.")
-            data["pending"][0]["decision"] = approved
+            pending = data["pending"][0]
+            call = pending["call"]
+            if remember is not None and (not approved or call["name"] != "run_command"
+                                         or remember not in ("once", "task", "project")):
+                raise ValueError("Remember requires approval of a command and must be once, task, or project.")
+            if remember in ("task", "project"):
+                args = call.get("args", call.get("arguments", {}))
+                rule = suggest_rule(args["command"])
+                if rule is None:
+                    raise ValueError("This command cannot be remembered. Use Approve once.")
+                if remember == "task":
+                    grants = data.setdefault("grants", [])
+                    if rule not in grants:
+                        grants.append(rule)
+                else:
+                    self.permissions.add(data["project"], rule)
+            pending["decision"] = approved
             self._save(db, task, data)
             self._event(db, task, "decision", {"id": action, "approved": approved})
             self._status(db, task, "queued")
@@ -294,6 +312,20 @@ class Tasks:
                     if status == "completed":
                         self._event(db, task, "summary", {"changed": data["changed"]})
 
+    def _apply_policy(self, data, root, name, args, action):
+        command = args.get("command", "")
+        rules = self.permissions.rules(root) if name == "run_command" else {}
+        decision, reason = evaluate(name, command, rules, data.get("grants", []))
+        if decision == "allow":
+            action.update(decision=True, auto={"reason": reason})
+        elif decision == "deny":
+            action.update(decision=False, denied=f"Command denied by {reason}.")
+        elif name == "run_command":
+            action["risk"] = risk_flags(command)
+            rule = suggest_rule(command)
+            if rule:
+                action["suggested_rule"] = {"label": label(rule), "argv": rule["argv"]}
+
     def _run(self, task, data, emit, check_cancelled):
         provider, model = data["provider"], data["model"]
         input_limit, output_limit, _ = model_limits(provider, model)
@@ -370,17 +402,19 @@ class Tasks:
                             raise ValueError("Tools require a selected project.")
                         args = validate(root, mode, name, args)
                         if name in APPROVED and "decision" not in action:
-                            with self.transaction() as db:
-                                if self._row(db, task)["status"] == "cancelling":
-                                    raise Cancelled()
-                                data["remaining_seconds"] = max(0, end - time.monotonic())
-                                data["elapsed"] = elapsed()
-                                self._save(db, task, data)
-                                self._status(db, task, "waiting")
-                                self._event(db, task, "approval", action)
-                            return None
+                            self._apply_policy(data, root, name, args, action)
+                            if "decision" not in action:
+                                with self.transaction() as db:
+                                    if self._row(db, task)["status"] == "cancelling":
+                                        raise Cancelled()
+                                    data["remaining_seconds"] = max(0, end - time.monotonic())
+                                    data["elapsed"] = elapsed()
+                                    self._save(db, task, data)
+                                    self._status(db, task, "waiting")
+                                    self._event(db, task, "approval", action)
+                                return None
                         if action.get("decision") is False:
-                            result = {"error": "The user rejected this action."}
+                            result = {"error": action.get("denied") or "The user rejected this action."}
                         else:
                             action["started"] = True
                             self._persist(task, data, "tool_started", action)

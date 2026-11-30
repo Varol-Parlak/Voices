@@ -10,14 +10,20 @@ ENV_NAMES = frozenset("""
 PATH PATHEXT SYSTEMROOT SYSTEMDRIVE COMSPEC WINDIR TEMP TMP TMPDIR HOME USERPROFILE
 APPDATA LOCALAPPDATA LANG TERM PYTHONUTF8 VIRTUAL_ENV JAVA_HOME GOPATH CARGO_HOME RUSTUP_HOME
 """.split())
-ENV_PREFIXES = ("PROGRAMFILES", "LC_")
+ENV_PREFIXES = ("PROGRAMFILES", "LC_", "NODE_", "NPM_CONFIG_")
+# Extend this allowlist with comma-separated variable names via VOICES_ENV_PASSTHROUGH.
+# Secret names and settings that inject code or override shell dispatch stay excluded.
+UNSAFE_ENV = {"NODE_OPTIONS", "NPM_CONFIG_SCRIPT_SHELL", "COMSPEC_OVERRIDE"}
 PRIVATE_NAMES = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 
 
 def scrub_environment():
+    extra = {key.strip().upper() for key in os.getenv("VOICES_ENV_PASSTHROUGH", "").split(",")}
     return {key: value for key, value in os.environ.items()
             if not any(word in key.upper() for word in PRIVATE_NAMES)
-            and (key.upper() in ENV_NAMES or key.upper().startswith(ENV_PREFIXES))}
+            and key.upper() not in UNSAFE_ENV
+            and not key.upper().startswith(("GIT_", "LD_", "DYLD_"))
+            and (key.upper() in ENV_NAMES or key.upper().startswith(ENV_PREFIXES) or key.upper() in extra)}
 
 
 def bounded_process(argv, *, env, limit, checkpoint, timeout=15):

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from git_tools import git_result
 from search_tools import glob_result, grep_result
+from process_tools import scrub_environment
 from task_runtime import CommandOutput
 from tool_registry import Param, ToolSpec, normalize_object
 
@@ -45,10 +46,11 @@ def resolve_path(root, value):
     resolved = (root / path).resolve()
     if not resolved.is_relative_to(root) or not visible(path) or not visible(resolved.relative_to(root)):
         raise ValueError("Path is outside the project or protected.")
-    if resolved.is_relative_to(APP_DATA):
-        relative = resolved.relative_to(APP_DATA)
-        if relative.parts and relative.parts[0].casefold() in PRIVATE_APP_PATHS:
-            raise ValueError("Voices application data is protected.")
+    for candidate in (root / path, resolved):
+        if candidate.is_relative_to(APP_DATA):
+            relative = candidate.relative_to(APP_DATA)
+            if relative.parts and relative.parts[0].casefold() in PRIVATE_APP_PATHS:
+                raise ValueError("Voices application data is protected.")
     return resolved
 
 
@@ -117,6 +119,7 @@ SPECS = {spec.name: spec for spec in (
     ToolSpec("delete_file", "Request approval to delete a file.", {
         "path": FILE_PATH, "revision": Param("string", "Revision returned by read_file."),
     }, EDIT_MODE, mutates_files=True),
+    # Read mode stays shell-free because there is no OS sandbox.
     ToolSpec("run_command", "Request approval to run a command in the selected project.", {
         "command": Param("string", "Exact shell command.", max_length=8000, min_length=1),
     }, EDIT_MODE),
@@ -338,8 +341,7 @@ def start_command(root, command, env):
 
 
 def run_command(root, command, emit, checkpoint, limit):
-    env = {key: value for key, value in os.environ.items()
-           if key.upper() not in {"GEMINI_API_KEY", "GOOGLE_API_KEY", "API_KEY", "API_KEY_NIM"}}
+    env = scrub_environment()
     process, job = start_command(root, command, env)
     pending = queue.Queue(maxsize=32)
     stopping = threading.Event()

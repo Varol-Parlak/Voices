@@ -26,10 +26,10 @@ def voice_options():
     return {path.stem.removeprefix("p_"): path for path in PROFILES.glob("p_*.md")}
 
 
-def create_app(database=None):
+def create_app(database=None, *, permissions=None):
     app = Flask(__name__, static_folder=str(BASE_DIR / "templates"), static_url_path="")
     app.config.update(TRUSTED_HOSTS=["localhost", "127.0.0.1", "[::1]"], MAX_CONTENT_LENGTH=12 * 1024 * 1024)
-    tasks = Tasks(database or BASE_DIR / "memory" / "tasks.sqlite3")
+    tasks = Tasks(database or BASE_DIR / "memory" / "tasks.sqlite3", permissions=permissions)
 
     @app.before_request
     def same_origin():
@@ -108,6 +108,24 @@ def create_app(database=None):
                   "use_context": data.get("use_context") is True}
         return jsonify(tasks.create(task, conversation, config)), 202
 
+    @app.get("/api/permissions")
+    def permission_list():
+        project = request.args.get("project")
+        if project not in project_options():
+            raise ValueError("Select a configured project folder.")
+        return jsonify(rules=tasks.permissions.listing(project))
+
+    @app.delete("/api/permissions")
+    def permission_remove():
+        data = request.get_json()
+        if not isinstance(data, dict) or not isinstance(data.get("project"), str):
+            raise ValueError("Select a configured project folder.")
+        project = data["project"]
+        if project not in project_options():
+            raise ValueError("Select a configured project folder.")
+        tasks.permissions.remove(project, data.get("id"))
+        return jsonify(rules=tasks.permissions.listing(project))
+
     @app.get("/api/tasks/<task>")
     def detail(task):
         return jsonify(tasks.get(task))
@@ -117,7 +135,9 @@ def create_app(database=None):
         data = request.get_json()
         if not isinstance(data, dict) or type(data.get("approved")) is not bool:
             raise ValueError("Specify the pending action ID and approval decision.")
-        tasks.decide(task, data.get("action"), data["approved"])
+        if "remember" in data and data["remember"] not in ("once", "task", "project"):
+            raise ValueError("Remember must be once, task, or project.")
+        tasks.decide(task, data.get("action"), data["approved"], data.get("remember"))
         return jsonify(tasks.get(task))
 
     @app.post("/api/tasks/<task>/cancel")
