@@ -1,6 +1,8 @@
 """Visibility for structured tools and project context."""
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import batched
 from pathlib import Path
 
@@ -13,6 +15,24 @@ PROTECTED = {".git", ".aws", ".ssh", ".codex", ".agents"}
 GENERATED = {".venv", "venv", "env", "node_modules", "__pycache__", "dist", "build",
              ".next", ".pytest_cache", ".mypy_cache", "coverage", "target", ".dart_tool", ".gradle"}
 ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
+_WORKTREE = ContextVar("voices_owned_worktree", default=None)
+
+
+@contextmanager
+def owned_worktree(checkout, origin):
+    token = _WORKTREE.set((checkout, origin))
+    try:
+        yield
+    finally:
+        _WORKTREE.reset(token)
+
+
+def scoped_private_path(path):
+    ownership = _WORKTREE.get()
+    if ownership and path.is_relative_to(ownership[0]):
+        checkout, origin = ownership
+        return private_app_path(origin / path.relative_to(checkout))
+    return private_app_path(path)
 
 
 def private_app_path(path):
@@ -67,7 +87,7 @@ class ProjectPaths:
                     continue
             except (OSError, RuntimeError):
                 continue
-            if any(private_app_path(p) or any(map(protected, p.parts[1:]))
+            if any(scoped_private_path(p) or any(map(protected, p.parts[1:]))
                    for p in (requested, resolved)):
                 continue
             selected_paths = (requested.relative_to(self.root), resolved.relative_to(self.root))

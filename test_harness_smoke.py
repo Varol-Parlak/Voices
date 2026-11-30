@@ -142,6 +142,13 @@ class HarnessSmokeTests(unittest.TestCase):
         self.assertEqual(result["changed"], ["fixture.py"])
         self.assertEqual(result["usage"]["input"], 120 * (len(steps) + 1))
         self.assertEqual((project / "fixture.py").read_bytes().replace(b"\r\n", b"\n"),
+                         b"value = 1\nname = 'old'\n")
+        review = request(route + "/review")
+        self.assertEqual(review["state"], "ready", review)
+        self.assertIn("+value = 3", review["patch"])
+        applied = request(route + "/review", {"action": "apply", "tip": review["tip"], "head": review["origin_head"]})
+        self.assertEqual(applied["state"], "applied")
+        self.assertEqual((project / "fixture.py").read_bytes().replace(b"\r\n", b"\n"),
                          b"value = 3\nname = 'new'\n")
         events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith('data: {"id":')]
         self.assertEqual(sum(event["kind"] == "approval" for event in events), 1)

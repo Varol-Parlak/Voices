@@ -9,13 +9,13 @@ from pathlib import Path
 from process_tools import bounded_process, scrub_environment
 
 GIT_OUTPUT = 4_000_000
-READ_CONFIG = ("core.quotepath=false", "color.ui=never", "core.fsmonitor=false",
+READ_CONFIG = ("core.quotepath=false", "color.ui=never", "core.fsmonitor=false", "core.longpaths=true",
                "core.pager=cat", "log.showSignature=false", "protocol.allow=never")
 DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-renames", "--relative", "--no-color",
               "--ignore-submodules=all")
 
 
-def git(root, args, checkpoint, limit=GIT_OUTPUT, *, stdin=None, ok_codes=(0,)):
+def git(root, args, checkpoint, limit=GIT_OUTPUT, *, stdin=None, ok_codes=(0,), hooks_dir=None, index=None):
     # Search a trusted PATH location and always pass an absolute executable.
     env = scrub_environment()
     path = next((value for key, value in env.items() if key.upper() == "PATH"), os.defpath)
@@ -30,16 +30,25 @@ def git(root, args, checkpoint, limit=GIT_OUTPUT, *, stdin=None, ok_codes=(0,)):
         raise ValueError("Git is unavailable. Install Git to use repository tools.")
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_PAGER="cat",
                GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
     config = [item for option in READ_CONFIG for item in ("-c", option)]
     prefix = [executable, "-C", str(root), "--no-pager"]
     if args[0] != "check-ignore":
         prefix.append("--literal-pathspecs")
     prefix.extend(config)
-    if args[0] in ("status", "diff"):
-        # Git can run a repository-configured clean filter even for status.
+    if hooks_dir is not None:
+        if hooks_dir.is_symlink() or hooks_dir.is_junction() or any(hooks_dir.iterdir()):
+            raise ValueError("The private directory used to disable Git hooks is unavailable.")
+        prefix.extend(("-c", f"core.hooksPath={hooks_dir.as_posix()}", "-c", "commit.gpgsign=false",
+                       "-c", "submodule.recurse=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+                       "-c", "core.splitIndex=false", "-c", "core.untrackedCache=false",
+                       "-c", "core.alternateRefsCommand=", "-c", "rerere.enabled=false"))
+    if args[0] in ("status", "diff") or hooks_dir is not None:
+        # Git can run repository-configured filters on status, checkout, or add.
         names, capped, code = bounded_process(
             [*prefix, "config", "--null", "--name-only", "--get-regexp",
-             r"^filter\..+\.(clean|process|required)$"], env=env, limit=32_768, checkpoint=checkpoint,
+             r"^filter\..+\.(clean|smudge|process|required)$"], env=env, limit=32_768, checkpoint=checkpoint,
         )
         if capped or code not in (0, 1):
             git_top(root, checkpoint)
@@ -48,7 +57,7 @@ def git(root, args, checkpoint, limit=GIT_OUTPUT, *, stdin=None, ok_codes=(0,)):
         for driver in sorted(drivers):
             if not re.fullmatch(r"filter\.[A-Za-z0-9_.-]+", driver):
                 raise ValueError("Git filter configuration uses an unsupported driver name.")
-            prefix.extend(("-c", f"{driver}.clean=", "-c", f"{driver}.process=",
+            prefix.extend(("-c", f"{driver}.clean=", "-c", f"{driver}.smudge=", "-c", f"{driver}.process=",
                            "-c", f"{driver}.required=false"))
     process_input = {} if stdin is None else {"stdin": stdin}
     data, truncated, code = bounded_process(
@@ -59,7 +68,7 @@ def git(root, args, checkpoint, limit=GIT_OUTPUT, *, stdin=None, ok_codes=(0,)):
         if args == ["rev-parse", "--show-toplevel"]:
             raise ValueError("The selected folder is not in a Git work tree.")
         git_top(root, checkpoint)
-        raise ValueError("Git could not complete the read-only request. Check the repository or ref.")
+        raise ValueError("Git could not complete the request. Check the repository, ref, and permissions.")
     return data, truncated
 
 

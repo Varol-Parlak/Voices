@@ -15,6 +15,10 @@ const imageUpload = byId("imageUpload");
 const historySearch = byId("historySearch");
 const clearSearch = byId("clearSearch");
 const addProjectDialog = byId("addProjectDialog");
+const reviewDialog = byId("reviewDialog");
+const cleanupDialog = byId("cleanupDialog");
+let displayedReview = null;
+let cleanupSelection = null;
 
 const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const activeStatuses = new Set(["queued", "running", "waiting", "cancelling"]);
@@ -190,7 +194,7 @@ function syncStatusBar() {
   const continueHidden = byId("continueTask").hidden;
   const undoHidden = byId("undoTask").hidden;
   const hasStatus = Boolean(statusEl.textContent);
-  statusBar.hidden = !hasStatus && continueHidden && undoHidden;
+  statusBar.hidden = !hasStatus && continueHidden && undoHidden && byId("reviewTask").hidden;
 
   const badge = byId("headerStatusBadge");
   if (!currentStatus || currentStatus === "completed") {
@@ -212,12 +216,16 @@ function updateStatus(value) {
   statusEl.textContent = statusLabel[value] || value || "";
   byId("continueTask").hidden = !["cancelled", "interrupted"].includes(value);
   byId("undoTask").hidden = true;
+  byId("reviewTask").hidden = true;
   syncStatusBar();
 }
 
 function updateUndoControls(task) {
   byId("undoTask").hidden = !task.undo_available;
-  if (task.undo_started) byId("continueTask").hidden = true;
+  const worktree = task.review;
+  byId("reviewTask").hidden = !worktree || !terminal.has(task.status);
+  byId("reviewTask").textContent = worktree?.tip ? "View diff" : "Review worktree";
+  if (task.undo_started || ["discarded", "attention"].includes(worktree?.state)) byId("continueTask").hidden = true;
   syncStatusBar();
 }
 
@@ -313,6 +321,17 @@ function renderProjectMenu() {
   add.setAttribute("role", "menuitem");
   add.removeAttribute("aria-checked");
   menu.append(add);
+
+  const cleanup = createPopoverItem("Clean up task worktrees", "", false, () => {
+    cleanupSelection = null;
+    byId("cleanupError").textContent = "";
+    byId("cleanupPreview").textContent = "";
+    byId("cleanupConfirm").hidden = true;
+    cleanupDialog.showModal();
+  });
+  cleanup.setAttribute("role", "menuitem");
+  cleanup.removeAttribute("aria-checked");
+  menu.append(cleanup);
 }
 
 function renderVoiceMenu() {
@@ -1664,6 +1683,94 @@ byId("undoTask").addEventListener("click", () => run(async () => {
     button.disabled = false;
   }
 }));
+
+async function showReview(id, page = 0) {
+  const review = await api(`/api/tasks/${id}/review?${new URLSearchParams({page})}`);
+  if (id !== taskId) return;
+  displayedReview = {id, ...review};
+  const revisions = [
+    `Branch ${review.branch}`, `Base ${review.base}`, `Task tip ${review.tip || "Pending checkpoint"}`,
+  ];
+  if (review.origin_head) revisions.push(`Origin HEAD ${review.origin_head}`);
+  if (review.commits.length) revisions.push(`Commits\n${review.commits.join("\n")}`);
+  if (review.files.length) revisions.push(`Changed files\n${review.files.join("\n")}`);
+  if (review.binary.length) revisions.push(`Binary files\n${review.binary.join("\n")}`);
+  if (review.diffstat) revisions.push(review.diffstat);
+  byId("reviewDetails").textContent = revisions.join("\n\n");
+  byId("reviewMessage").textContent = review.truncated ? `${review.message} The preview is truncated.` : review.message;
+  byId("reviewPatch").textContent = review.patch;
+  byId("reviewPatch").hidden = !review.patch;
+  byId("reviewPrevious").disabled = !review.page;
+  byId("reviewNext").disabled = review.next_page === null;
+  byId("reviewNext").textContent = review.next_page === null ? "Next page" : `Next page (${review.next_page + 1})`;
+  byId("reviewApply").disabled = !review.can_apply;
+  byId("reviewKeep").disabled = !["open", "ready", "kept", "empty", "blocked"].includes(review.state);
+  byId("reviewDiscard").disabled = ["attention", "discarded", "applying", "discarding"].includes(review.state);
+  byId("reviewError").textContent = "";
+}
+
+byId("reviewTask").addEventListener("click", () => run(async () => {
+  await showReview(taskId);
+  if (displayedReview?.id === taskId && !reviewDialog.open) reviewDialog.showModal();
+}));
+
+for (const [control, direction] of [["reviewPrevious", -1], ["reviewNext", 1]]) {
+  byId(control).addEventListener("click", () => run(async () => {
+    const review = displayedReview;
+    if (review) await showReview(review.id, review.page + direction);
+  }));
+}
+
+for (const [control, action] of [["reviewApply", "apply"], ["reviewKeep", "keep"], ["reviewDiscard", "discard"]]) {
+  byId(control).addEventListener("click", async () => {
+    const review = displayedReview;
+    if (!review || taskId !== review.id) return;
+    if (action === "discard" && !window.confirm("Discard this task worktree and delete its task branch?")) return;
+    const button = byId(control);
+    button.disabled = true;
+    try {
+      await api(`/api/tasks/${review.id}/review`, {action, tip: review.tip, head: review.origin_head,
+                                                confirmed: action === "discard"});
+      await showReview(review.id);
+      const task = await api(`/api/tasks/${review.id}`);
+      if (taskId === review.id) updateUndoControls(task);
+    } catch (error) {
+      if (taskId === review.id) byId("reviewError").textContent = error.message;
+      button.disabled = false;
+    }
+  });
+}
+
+byId("cleanupForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const days = Number(byId("cleanupDays").value);
+  cleanupSelection = null;
+  byId("cleanupConfirm").hidden = true;
+  byId("cleanupError").textContent = "";
+  try {
+    const {candidates} = await api(`/api/worktree-cleanup?${new URLSearchParams({days})}`);
+    cleanupSelection = {days, candidates};
+    byId("cleanupPreview").textContent = candidates.map(entry => entry.branch).join("\n") || "No eligible worktrees.";
+    byId("cleanupConfirm").hidden = !candidates.length;
+  } catch (error) {
+    byId("cleanupError").textContent = error.message;
+  }
+});
+
+byId("cleanupConfirm").addEventListener("click", async () => {
+  const selection = cleanupSelection;
+  if (!selection || !window.confirm("Delete the listed worktrees and their task branches?")) return;
+  cleanupSelection = null;
+  byId("cleanupConfirm").hidden = true;
+  try {
+    const result = await api("/api/worktree-cleanup", {...selection, confirmed: true});
+    byId("cleanupPreview").textContent = `Deleted ${result.removed.length} worktree(s).`;
+    byId("cleanupError").textContent = result.errors.map(entry => entry.error).join("\n");
+    await refreshTasks();
+  } catch (error) {
+    byId("cleanupError").textContent = error.message;
+  }
+});
 
 byId("newChat").addEventListener("click", () => {
   source?.close();

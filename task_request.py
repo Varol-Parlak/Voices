@@ -11,6 +11,26 @@ def voice_options():
     return {path.stem.removeprefix("p_"): path for path in (APP_DATA / "profiles").glob("p_*.md")}
 
 
+def render_system(config, root, *, voices=voice_options, build_prompt=build_system_prompt, profile_enabled=True):
+    persona, profile = "", ""
+    voice = config.get("voice")
+    voice_file = voices().get(voice)
+    if voice_file:
+        try:
+            with voice_file.open(encoding="utf-8") as stream:
+                persona = stream.read(2500)
+        except (OSError, UnicodeError):
+            pass
+    if profile_enabled and config.get("goal") and config.get("use_context"):
+        from context import get_goal_profile, load_goals
+        try:
+            profile = get_goal_profile(config["goal"], load_goals())
+        except (OSError, ValueError):
+            pass
+    return build_prompt(root=root, mode=config["mode"], provider=config["provider"], model=config["model"],
+                        profile=profile, persona=persona)
+
+
 def explicit_project(value, projects):
     try:
         path = Path(value).expanduser().resolve(strict=True)
@@ -53,24 +73,7 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
     voice = data.get("voice") if isinstance(data.get("voice"), str) else None
     use_context = data.get("use_context") is True
 
-    def system():
-        persona, profile = "", ""
-        voice_file = voices().get(voice)
-        if voice_file:
-            try:
-                with voice_file.open(encoding="utf-8") as stream:
-                    persona = stream.read(2500)
-            except (OSError, UnicodeError):
-                pass
-        if goal and use_context:
-            from context import get_goal_profile, load_goals
-            try:
-                profile = get_goal_profile(goal, load_goals())
-            except (OSError, ValueError):
-                pass
-        return build_prompt(root=project or None, mode=mode, provider=provider, model=model,
-                            profile=profile, persona=persona)
-
-    return ({"provider": provider, "model": model, "mode": mode, "project": project,
-             "flex": provider == "gemini" and flex, "goal": goal, "voice": voice,
-             "prompt": prompt, "use_context": use_context}, system)
+    config = {"provider": provider, "model": model, "mode": mode, "project": project,
+              "flex": provider == "gemini" and flex, "goal": goal, "voice": voice,
+              "prompt": prompt, "use_context": use_context}
+    return config, lambda: render_system(config, project or None, voices=voices, build_prompt=build_prompt)

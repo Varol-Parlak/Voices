@@ -20,7 +20,9 @@ Open http://127.0.0.1:5500. If the Windows Python launcher is unavailable, use t
 
 Use a model that supports tools for project work. The embedding model is required for project search. Install `minicpm-v` with Ollama if you want to send images. Image analysis uses Ollama.
 
-To enable Gemini, add the settings in `.env.example` to your local `.env`. Use a Gemini API key and a list of Gemini model IDs available to your API project. Restart Voices. Keep the key out of Git.
+Ollama works with an empty `.env`. To enable Gemini, create `.env` in the checkout you run, add `GEMINI_API_KEY` and set `VOICES_GEMINI_MODELS` to a comma-separated list of model IDs available to your API project. Restart Voices. Keep the key out of Git.
+
+The numeric settings are optional. Leave `VOICES_MAX_OUTPUT_TOKENS` and `VOICES_CONTEXT_TOKENS` blank to use the provider defaults in the table below. Leave `VOICES_MAX_CONTEXT_CHARS` blank for no extra character cap, `VOICES_GEMINI_THINKING` blank to use the model's setting, and `VOICES_ENV_PASSTHROUGH` blank to pass only the built-in environment variables. For a lower starting budget on Gemini, set `VOICES_MAX_TOTAL_TOKENS=100000`. The budget is checked between model responses and can be exceeded by the last response.
 
 ## Add a project
 
@@ -35,18 +37,26 @@ Structured file tools, Git views and indexed context hide credential files, priv
 ## Run a task
 
 1. Select a project, provider, and model. **Read only** offers `list_files`, paged `read_file`, `glob`, `grep`, `git_status`, `git_diff`, `git_log`, `git_show`, and `update_plan`. **Edit files** adds `edit_file`, `multi_edit`, `write_file`, `delete_file`, and `run_command`.
-2. Enter a request. Open task activity to inspect tool calls, command output, and diffs. Read and search results report truncation and paging where applicable. Voices tracks file reads and revisions per task. Read an existing file before editing or overwriting it. `multi_edit` applies its replacements in order and saves only when every edit matches.
+2. Enter a request. Git edit tasks start in a private worktree from the recorded commit. Open task activity to inspect tool calls, command output, and diffs. Voices tracks file reads and revisions per task. Read an existing file before editing or overwriting it. `multi_edit` applies its replacements in order and saves only when every edit matches.
 3. Review commands in the approval card. **Approve once** authorizes the action. **Allow for this task** saves a command prefix until the task ends. **Always allow** saves the shown prefix for this project. Use **Command rules** to review and remove saved prefixes. The built-in allowlist only covers the shell built-in for printing the working directory. Deletion always requires approval.
 4. Use **Stop** to cancel and **Continue** to resume a cancelled or interrupted task. Round, time, and task-token limits interrupt work and Continue grants a fresh allowance. If a prior command or edit may have run before an interruption, Voices reports the uncertainty and asks the model to inspect the current state.
-5. Use **Undo file changes** on a finished task to restore changes recorded by its file tools. Voices checks recorded revisions before restoring files. Review shell changes and edits from older tasks manually. Undo may leave empty directories created by `write_file`.
+5. For finished Git edit tasks, open **View diff** and decide whether to apply, keep, or discard the worktree. Use **Undo file changes** on legacy and non-Git tasks to restore changes recorded by their file tools. Voices checks recorded revisions before restoring files.
 
-Shell commands run with your account permissions in the selected project. Compound commands and ambiguous quoting ask each time. Remembered rules match whole tokens, are stored in `memory/permissions.json`, and only apply to the selected project or task. The environment allowlist keeps ordinary toolchain settings. To add one, set `VOICES_ENV_PASSTHROUGH` to comma-separated variable names. Names containing `KEY`, `TOKEN`, `SECRET`, or `PASSWORD` are always dropped.
+Shell commands start in the task's execution folder and run with your account permissions. An approved local command can still access other folders on your computer. Compound commands and ambiguous quoting ask each time. Remembered rules match whole tokens, are stored in `memory/permissions.json`, and only apply to the selected project or task. The environment allowlist keeps ordinary toolchain settings. To add one, set `VOICES_ENV_PASSTHROUGH` to comma-separated variable names. Names containing `KEY`, `TOKEN`, `SECRET`, or `PASSWORD` are always dropped.
 
 For project tasks, Voices reads `AGENTS.md` from the Git root down to the selected folder. At each level it falls back to `GEMINI.md`, then `CLAUDE.md`. Closer instructions take precedence over parent instructions. User requests and built-in permission checks take precedence over project instructions. The task plan updates in place as work advances.
 
 The sidebar groups saved tasks by conversation. **New chat** starts another conversation. The local task database is `memory/tasks.sqlite3`. The project index is under `memory/chroma`.
 
 For a supported Gemini model, turn on **Flex (50% off)** next to the model picker to use Google's discounted inference tier. The browser tab remembers the toggle, and each new task uses the setting at send time. You can change it between turns in the same conversation. Voices allows up to 15 minutes per Flex attempt and retries HTTP 429 and 503 up to four times on Flex. Time spent on Flex requests and retry waits is excluded from the task's normal execution budget.
+
+## Review Git edits
+
+The task worktree starts at the selected repository's committed HEAD. Uncommitted origin files, its index, ignored dependencies and origin index excerpts stay out of the task checkout. If the selected project is a subdirectory, structured tools remain scoped to that folder. Install any missing dependencies in the task checkout through the normal approval flow. **Continue** reuses the worktree after a stop or interruption.
+
+**View diff** shows the base, tip, changed files, commits and paged patch. **Apply to checkout** checks the displayed revisions and requires a clean original branch and index. If HEAD moved, reopen the review to see the current revision and run a new conflict check. A successful apply leaves a single staged, uncommitted patch. Binary changes and changes outside the selected folder or involving protected paths require manual handling.
+
+**Keep branch** retains the branch and its worktree. **Discard** removes both after confirmation. Use **Clean up task worktrees** in the project menu to preview older completed or failed worktrees. Active, resumable and explicitly kept tasks are excluded. If a checkout moved or an interrupted operation cannot be reconciled, the review asks for manual inspection.
 
 ## Task limits and usage
 
@@ -80,7 +90,7 @@ loopback port when available and Flask's HTTP test client in restricted environm
 python voices_cli.py run --project C:\Code\my-project --provider ollama --model llama3.1:8b --mode edit --prompt "Fix the failing test" --max-total-tokens 20000 --json result.json
 ```
 
-The CLI uses the web task engine with a private temporary database and permission store per invocation. You can give it an existing folder directly. Use `--tier flex` with Gemini when the model supports it. Use `--no-context` to skip optional indexed context for a registered project. Logs go to stderr, the final answer goes to stdout, and `--json` saves the outcome, usage and events. Treat that file as local task history because events can contain project excerpts and command output.
+The CLI uses the web task engine with a private database and permission store per invocation. Git edit tasks retain review state in `memory/headless`. Run the printed `python voices_cli.py review TASK_ID view` command to inspect the checkpoint. Pass the displayed revisions to `review TASK_ID apply --tip TIP --head ORIGIN_HEAD`, use `keep --tip TIP` to retain the branch, or use `discard --tip TIP --confirm` to remove it. You can give the CLI an existing folder directly. Use `--tier flex` with Gemini when the model supports it. Use `--no-context` to skip optional indexed context for a registered project. Logs go to stderr, the final answer goes to stdout, and `--json` saves the outcome, usage and events. Treat that file as local task history because events can contain project excerpts and command output.
 
 The CLI rejects actions that require approval. For a command you trust, pass a whole-token prefix such as `--auto-approve-prefix "python -m unittest"`. The grant applies to that invocation, respects saved project deny rules, and cannot approve the file deletion tool or recognized deleting commands. Test modules and other granted programs run with your local account. Exit codes are `0` for a completed task, `1` for a task failure, `2` for invalid arguments or output errors, `3` for a task interrupted by its limits, and `130` for cancellation.
 

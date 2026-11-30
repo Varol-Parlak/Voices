@@ -135,6 +135,30 @@ def create_app(database=None, *, permissions=None):
         request.get_json()
         return jsonify(tasks.undo(task))
 
+    @app.get("/api/tasks/<task>/review")
+    def review(task):
+        return jsonify(tasks.review(task, int(request.args.get("page", "0"))))
+
+    @app.post("/api/tasks/<task>/review")
+    def review_decision(task):
+        data = request.get_json()
+        if (not isinstance(data, dict) or not isinstance(data.get("action"), str)
+                or any(data.get(key) is not None and not isinstance(data[key], str) for key in ("tip", "head"))):
+            raise ValueError("Submit a review action and the revisions it shows.")
+        return jsonify(tasks.review_decision(task, data["action"], tip=data.get("tip"),
+                                             head=data.get("head"), confirmed=data.get("confirmed") is True))
+
+    @app.get("/api/worktree-cleanup")
+    def worktree_cleanup():
+        return jsonify(tasks.review_cleanup(int(request.args.get("days", "30"))))
+
+    @app.post("/api/worktree-cleanup")
+    def worktree_cleanup_decision():
+        data = request.get_json()
+        if not isinstance(data, dict) or data.get("confirmed") is not True or not isinstance(data.get("candidates"), list):
+            raise ValueError("Confirm the worktrees shown in the cleanup preview.")
+        return jsonify(tasks.review_cleanup(data.get("days"), data["candidates"]))
+
     @app.get("/api/tasks/<task>/events")
     def events(task):
         tasks.get(task)

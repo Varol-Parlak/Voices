@@ -12,8 +12,11 @@ from pathlib import Path
 from command_policy import Permissions, evaluate, headless_command, label, risk_flags, suggest_rule
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, user_message
+from project_paths import owned_worktree
+from task_request import render_system
 from task_runtime import charged, check_repetition, check_token_limit, model_output
 from task_tools import APP_DATA, APPROVED, SPECS, execute, restore_file, schemas, undo_path, validate
+from worktrees import Worktrees
 
 TERMINAL = {"cancelled", "interrupted", "completed", "failed"}
 FILE_MUTATIONS = {name for name, spec in SPECS.items() if spec.mutates_files}
@@ -32,7 +35,7 @@ class Cancelled(Exception):
 
 
 class Tasks:
-    def __init__(self, database, permissions=None, *, model_request=None):
+    def __init__(self, database, permissions=None, *, model_request=None, worktree_home=None):
         self.database = Path(database)
         self.permissions = Permissions(permissions or APP_DATA / "memory" / "permissions.json")
         self.file_lock = threading.Lock()
@@ -49,9 +52,14 @@ class Tasks:
                     id INTEGER PRIMARY KEY, task TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_task ON events(task, id);
+                CREATE TABLE IF NOT EXISTS task_reviews (
+                    task TEXT PRIMARY KEY, data TEXT NOT NULL
+                );
             """)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
                 self._status(db, row["id"], "interrupted")
+        self.worktrees = Worktrees(worktree_home or self.database.parent / "worktrees", self.transaction)
+        self.worktrees.reconcile()
 
     @contextmanager
     def transaction(self, write=True):
@@ -111,8 +119,7 @@ class Tasks:
             ).fetchall()
         return [{"id": row["id"], "kind": row["kind"], "data": json.loads(row["data"])} for row in rows]
 
-    @staticmethod
-    def _summary(row):
+    def _summary(self, row, db):
         data = json.loads(row["data"])
         result = {key: data[key] for key in ("project", "provider", "model", "mode", "prompt", "changed")}
         result.update({key: row[key] for key in ("id", "conversation", "status", "created", "updated")})
@@ -124,34 +131,87 @@ class Tasks:
         result["plan"] = data.get("plan", [])
         if row["status"] == "waiting":
             result["approval"] = data["pending"][0]
-        result["undo_available"] = row["status"] in TERMINAL and bool(data.get("undo_files"))
+        review = self.worktrees.get(row["id"], db)
+        if review:
+            result["review"] = self.worktrees.summary(review)
+        result["undo_available"] = not review and row["status"] in TERMINAL and bool(data.get("undo_files"))
         result["undo_started"] = data.get("undo_started", False)
         return result
 
     def get(self, task):
         with self.transaction(write=False) as db:
-            return self._summary(self._row(db, task))
+            return self._summary(self._row(db, task), db)
 
     def answer(self, task):
         with self.transaction(write=False) as db:
             return json.loads(self._row(db, task)["data"]).get("answer", "")
 
+    def review_record(self, task):
+        with self.transaction(write=False) as db:
+            self._row(db, task)
+            review = self.worktrees.get(task, db)
+            if not review:
+                raise ValueError("This task uses file-level undo.")
+            return review
+
+    def review(self, task, page=0):
+        result = self.worktrees.view(self.review_record(task), page)
+        result["can_apply"] = result["can_apply"] and self.get(task)["status"] == "completed"
+        return result
+
+    def review_decision(self, task, action, *, tip=None, head=None, confirmed=False, cleanup=None):
+        review = self.review_record(task)
+
+        def status(db=None):
+            if db is not None:
+                return self._row(db, task)["status"]
+            with self.transaction(write=False) as connection:
+                return self._row(connection, task)["status"]
+
+        if action == "apply":
+            return self.worktrees.apply(review, status, tip, head)
+        if action in {"keep", "discard"}:
+            return self.worktrees.disposition(review, status, action, tip, confirmed, cleanup=cleanup)
+        raise ValueError("Choose Apply, Keep, or Discard.")
+
+    def review_cleanup(self, days, confirmed=None):
+        if type(days) is not int or not 1 <= days <= 3650:
+            raise ValueError("Choose a cleanup age from 1 to 3650 days.")
+        candidates = self.worktrees.cleanup_preview(days)
+        if confirmed is None:
+            return {"candidates": candidates}
+        if not isinstance(confirmed, list) or len(confirmed) > 100:
+            raise ValueError("Confirm up to 100 worktrees from the cleanup preview.")
+        by_id = {candidate["task"]: candidate for candidate in candidates}
+        if any(not isinstance(entry, dict) or type(entry.get("task")) is not str
+               or entry != by_id.get(entry["task"]) for entry in confirmed):
+            raise ValueError("Cleanup candidates changed. Open a fresh preview.")
+        removed, errors = [], []
+        for entry in confirmed:
+            try:
+                self.review_decision(entry["task"], "discard", tip=entry["tip"], confirmed=True, cleanup=entry)
+                removed.append(entry["task"])
+            except (OSError, ValueError) as exc:
+                errors.append({"task": entry["task"], "error": str(exc)})
+        return {"removed": removed, "errors": errors}
+
     def list(self):
         with self.transaction(write=False) as db:
-            return [self._summary(row) for row in db.execute("SELECT * FROM tasks ORDER BY created DESC")]
+            return [self._summary(row, db) for row in db.execute("SELECT * FROM tasks ORDER BY created DESC")]
 
     def create(self, task, conversation, config, *, build_system=None):
         with self.transaction() as db:
             old = db.execute("SELECT * FROM tasks WHERE id = ?", (task,)).fetchone()
             if old:
-                summary = self._summary(old)
+                summary = self._summary(old, db)
                 saved = json.loads(old["data"])
                 keys = ("project", "provider", "model", "mode", "prompt", "voice", "use_context")
                 if (summary["conversation"] != conversation or summary["flex"] != config.get("flex", False)
                         or any(saved.get(key) != config.get(key) for key in keys)):
                     raise ValueError("This task ID already belongs to another request.")
                 return summary
-            if build_system is not None:
+            review = self.worktrees.describe(task, config["project"]) if config.get("mode") == "edit" and config["project"] else None
+            if build_system is not None and review is None:
                 config = {**config, "system": build_system()}
             rows = db.execute(
                 "SELECT data FROM tasks WHERE conversation = ? AND status = 'completed' ORDER BY created DESC LIMIT 8",
@@ -171,6 +231,8 @@ class Tasks:
             now = time.time()
             db.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
                        (task, conversation, "queued", now, now, json.dumps(data)))
+            if review:
+                self.worktrees.save(review, db)
             self._event(db, task, "status", {"status": "queued"})
         self._launch(task)
         return self.get(task)
@@ -222,6 +284,9 @@ class Tasks:
             data = json.loads(row["data"])
             if data.get("undo_started"):
                 raise ValueError("This task's changes have been undone or undo is in progress. Start a new task.")
+            review = self.worktrees.get(task, db)
+            if review and review["state"] not in {"creating", "open", "ready", "empty", "blocked"}:
+                raise ValueError(review["message"])
             data.pop("remaining_seconds", None)
             data["run_round_start"] = data.get("round", 0)
             data["run_token_start"] = charged(data.get("usage", {}))
@@ -235,6 +300,8 @@ class Tasks:
                 row = self._row(db, task)
                 data = json.loads(row["data"])
                 records = data.get("undo_files", {})
+                if self.worktrees.get(task, db):
+                    raise ValueError("Use the task's worktree review to keep or discard these changes.")
                 if row["status"] not in TERMINAL or not records:
                     raise ValueError("There are no recorded file changes to undo for this task.")
                 if data.get("undo_uncertain") or any(
@@ -305,7 +372,29 @@ class Tasks:
             self.emit(task, kind, payload)
 
         try:
-            status = self._run(task, data, emit, check_cancelled)
+            review = self.worktrees.get(task)
+            if review:
+                checkout, execution, dirty = self.worktrees.ensure_checkout(review, check_cancelled)
+                with owned_worktree(checkout, Path(review["origin"])):
+                    if "execution_system" not in data:
+                        data["system"] = render_system(data, str(execution), profile_enabled=False)
+                        data["execution_system"] = True
+                        self._persist(task, data)
+                        if dirty:
+                            emit("notice", {"message": "The origin has uncommitted changes. The task starts from its recorded HEAD."})
+                        if data.get("use_context"):
+                            emit("notice", {"message": "Indexed excerpts were skipped because this task uses a private Git checkout."})
+                    status = self._run(task, data, emit, check_cancelled, execution=execution)
+                    if status == "completed":
+                        data["final_ready"] = True
+                        self._persist(task, data)
+                        review = self.worktrees.checkpoint(review, check_cancelled)
+                        folder = Path(review["folder"])
+                        if "files" in review:
+                            data["changed"] = [Path(name).relative_to(folder).as_posix() for name in review["files"]]
+                        emit("notice", {"message": review["message"]})
+            else:
+                status = self._run(task, data, emit, check_cancelled)
         except Cancelled:
             status = "cancelled"
         except LimitReached as exc:
@@ -349,7 +438,7 @@ class Tasks:
             if rule:
                 action["suggested_rule"] = {"label": label(rule), "argv": rule["argv"]}
 
-    def _run(self, task, data, emit, check_cancelled):
+    def _run(self, task, data, emit, check_cancelled, *, execution=None):
         provider, model = data["provider"], data["model"]
         input_limit, output_limit, _ = model_limits(provider, model)
         limits = Limits.load(provider, input_limit, output_limit)
@@ -367,13 +456,13 @@ class Tasks:
             if time.monotonic() >= end:
                 raise LimitReached("Task time limit reached.")
 
-        root = Path(data["project"]).resolve() if data["project"] else None
-        if root and (str(root) != data["project"] or not root.is_dir()):
+        root = execution or (Path(data["project"]).resolve() if data["project"] else None)
+        if root and (not root.is_dir() or (execution is None and str(root) != data["project"])):
             raise ValueError("The selected project folder has moved or is unavailable.")
         flex = provider == "gemini" and data.get("flex", False)
         mode = data["mode"]
         available = schemas(mode) if root else []
-        if root and data.get("use_context") and not data.get("context_loaded"):
+        if root and execution is None and data.get("use_context") and not data.get("context_loaded"):
             from context import get_relevant_chunks
 
             try:
@@ -436,7 +525,7 @@ class Tasks:
                             raise ValueError("Tools require a selected project.")
                         args = validate(root, mode, name, args)
                         if name in APPROVED and "decision" not in action:
-                            self._apply_policy(data, root, name, args, action)
+                            self._apply_policy(data, data["project"], name, args, action)
                             if "decision" not in action:
                                 with self.transaction() as db:
                                     if self._row(db, task)["status"] == "cancelling":

@@ -1570,6 +1570,31 @@ textarea#msgInput::placeholder {
 .command-rules-dialog ul { list-style: none; margin: 0; padding: 0; }
 .command-rules-dialog code { overflow-wrap: anywhere; }
 
+.worktree-dialog {
+  width: min(55rem, calc(100vw - 2rem));
+  max-height: 88vh;
+  overflow: auto;
+}
+
+.worktree-dialog pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#reviewPatch {
+  max-height: 45vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  padding: 0.65rem;
+}
+
+.review-actions {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
 .project-path-label {
   display: block;
   margin: 1rem 0 0.35rem;

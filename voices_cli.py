@@ -6,8 +6,9 @@ import os
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from command_policy import Permissions, invocation_grant
 from project_paths import APP_DATA
@@ -16,8 +17,10 @@ from providers import model_catalog
 from task_request import prepare_task, voice_options
 from task_runtime import USAGE_KEYS
 from tasks import TERMINAL, Tasks
+from worktrees import project_repo
 
 EXIT_CODES = {"completed": 0, "failed": 1, "interrupted": 3, "cancelled": 130}
+HEADLESS_STATE = APP_DATA / "memory" / "headless"
 
 
 def write_json(path, data):
@@ -59,9 +62,16 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
     start = time.monotonic()
     task, conversation = str(uuid4()), str(uuid4())
     events = []
-    with tempfile.TemporaryDirectory(prefix="voices-cli-", dir=state_parent, ignore_cleanup_errors=True) as directory:
+    git_edit = config["mode"] == "edit" and project_repo(Path(config["project"])) is not None
+    private_root = state_parent or HEADLESS_STATE
+    saved = private_root / task if git_edit else None
+    state_context = nullcontext(saved) if saved else tempfile.TemporaryDirectory(
+        prefix="voices-cli-", dir=state_parent, ignore_cleanup_errors=True,
+    )
+    with state_context as directory:
         state = Path(directory)
-        tasks = Tasks(state / "tasks.sqlite3", state / "permissions.json", model_request=model_request)
+        tasks = Tasks(state / "tasks.sqlite3", state / "permissions.json", model_request=model_request,
+                      worktree_home=private_root / "trees" if git_edit else None)
         tasks.create(task, conversation, config, build_system=system)
         cursor, cancel_deadline = 0, None
         while True:
@@ -92,7 +102,7 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
             "model": config["model"], "tier": "flex" if config["flex"] else "standard",
             "seed": seed, "answer": answer, "changed": summary["changed"], "rounds": summary["rounds"],
             "tokens": usage_totals(summary["usage"]), "latency_seconds": time.monotonic() - start,
-            "events": events}
+            "events": events, **({"review": summary["review"]} if "review" in summary else {})}
 
 
 def cli_projects():
@@ -141,7 +151,29 @@ def main(argv=None):
     run.add_argument("--max-total-tokens", type=nonnegative)
     run.add_argument("--seed", type=int)
     run.add_argument("--json", type=Path, dest="output")
+    review = commands.add_parser("review")
+    review.add_argument("task", type=UUID)
+    review.add_argument("action", choices=("view", "apply", "keep", "discard"))
+    review.add_argument("--page", type=nonnegative, default=0)
+    review.add_argument("--tip")
+    review.add_argument("--head")
+    review.add_argument("--confirm", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "review":
+        state = HEADLESS_STATE / str(args.task)
+        database = state / "tasks.sqlite3"
+        if not database.is_file():
+            parser.error("No saved headless task with that ID.")
+        try:
+            tasks = Tasks(database, state / "permissions.json", worktree_home=HEADLESS_STATE / "trees")
+            result = (tasks.review(str(args.task), args.page) if args.action == "view"
+                      else tasks.review_decision(str(args.task), args.action, tip=args.tip, head=args.head,
+                                                 confirmed=args.confirm))
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     if args.tier == "flex" and args.provider != "gemini":
         parser.error("Flex is available only with Gemini.")
     data = {**vars(args), "flex": args.tier == "flex", "use_context": not args.no_context}
@@ -152,6 +184,8 @@ def main(argv=None):
             write_json(args.output, result)
         if result["answer"]:
             print(result["answer"])
+        if result.get("review"):
+            print(f"Review worktree: python voices_cli.py review {result['task']} view", file=sys.stderr)
         return EXIT_CODES[result["status"]]
     except (ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)

@@ -90,6 +90,7 @@
               </svg>
               <span>Undo file changes</span>
             </button>
+            <button class="action-pill-btn" type="button" id="reviewTask" hidden>View diff</button>
           </div>
         </div>
 
@@ -254,6 +255,39 @@
     <p id="addProjectError" role="alert"></p>
     <button class="action-pill-btn" id="submitAddProject" type="submit">Add project</button>
   </form>
+</dialog>
+
+<dialog class="command-rules-dialog worktree-dialog" id="reviewDialog" aria-labelledby="reviewTitle">
+  <form method="dialog" class="command-rules-header">
+    <h2 id="reviewTitle">Task worktree</h2>
+    <button class="action-pill-btn" type="submit">Close</button>
+  </form>
+  <p id="reviewMessage" role="status"></p>
+  <pre id="reviewDetails"></pre>
+  <pre id="reviewPatch" tabindex="0" aria-label="Reviewed patch"></pre>
+  <div class="review-actions">
+    <button class="action-pill-btn" type="button" id="reviewPrevious">Previous page</button>
+    <button class="action-pill-btn" type="button" id="reviewNext">Next page</button>
+    <button class="action-pill-btn" type="button" id="reviewApply">Apply to checkout</button>
+    <button class="action-pill-btn" type="button" id="reviewKeep">Keep branch</button>
+    <button class="action-pill-btn" type="button" id="reviewDiscard">Discard</button>
+  </div>
+  <p id="reviewError" role="alert"></p>
+</dialog>
+
+<dialog class="command-rules-dialog worktree-dialog" id="cleanupDialog" aria-labelledby="cleanupTitle">
+  <form method="dialog" class="command-rules-header">
+    <h2 id="cleanupTitle">Clean up task worktrees</h2>
+    <button class="action-pill-btn" type="submit">Close</button>
+  </form>
+  <form id="cleanupForm" class="review-actions">
+    <label for="cleanupDays">Older than (days)</label>
+    <input id="cleanupDays" type="number" min="1" max="3650" value="30" required>
+    <button class="action-pill-btn" type="submit">Preview</button>
+  </form>
+  <pre id="cleanupPreview"></pre>
+  <button class="action-pill-btn" type="button" id="cleanupConfirm" hidden>Delete listed worktrees and branches</button>
+  <p id="cleanupError" role="alert"></p>
 </dialog>
 
 <template id="emptyChat">
