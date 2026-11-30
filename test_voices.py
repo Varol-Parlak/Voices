@@ -50,10 +50,13 @@ class VoicesTests(unittest.TestCase):
     def turn(calls=()):
         return ModelTurn({"role": "assistant", "content": "Done"}, list(calls))
 
+    def read_sample(self):
+        return {"name": "read_file", "arguments": {"path": "sample.txt"}}
+
     def test_edit_and_diff(self):
         edit = {"name": "edit_file", "arguments": {"path": "sample.txt",
                 "revision": digest(b"before\r\n"), "old_text": "before", "new_text": "after"}}
-        with patch("tasks.request_turn", side_effect=[self.turn([edit]), self.turn()]):
+        with patch("tasks.request_turn", side_effect=[self.turn([self.read_sample(), edit]), self.turn()]):
             url = self.start()
             self.assertEqual(self.wait_for(url, "completed")["changed"], ["sample.txt"])
         self.assertEqual(self.file.read_bytes(), b"after\r\n")
@@ -93,11 +96,11 @@ class VoicesTests(unittest.TestCase):
     def test_stale_edit_leaves_current_file_intact(self):
         edit = {"name": "edit_file", "arguments": {"path": "sample.txt",
                 "revision": digest(b"old content"), "old_text": "before", "new_text": "after"}}
-        with patch("tasks.request_turn", side_effect=[self.turn([edit]), self.turn()]):
+        with patch("tasks.request_turn", side_effect=[self.turn([self.read_sample(), edit]), self.turn()]):
             url = self.start()
             self.assertEqual(self.wait_for(url, "completed")["changed"], [])
         self.assertEqual(self.file.read_bytes(), b"before\r\n")
-        self.assertIn("File changed since", self.client.get(url + "/events").get_data(as_text=True))
+        self.assertIn("file changed since", self.client.get(url + "/events").get_data(as_text=True))
 
     def test_local_startup_without_gemini_key(self):
         with patch.dict("os.environ", {"GEMINI_API_KEY": ""}):
@@ -367,7 +370,7 @@ class VoicesTests(unittest.TestCase):
                   "revision": "new", "old_text": "", "new_text": "new file"}}
         delete = {"name": "delete_file", "arguments": {"path": "removed.txt",
                   "revision": digest(b"restore me\r\n")}}
-        with patch("tasks.request_turn", side_effect=[self.turn([edit, create, delete]), self.turn()]):
+        with patch("tasks.request_turn", side_effect=[self.turn([self.read_sample(), edit, create, delete]), self.turn()]):
             url = self.start()
             action = self.wait_for(url, "waiting")["approval"]["id"]
             self.client.post(url + "/decision", json={"approved": True, "action": action})
@@ -386,7 +389,7 @@ class VoicesTests(unittest.TestCase):
                   "revision": "new", "old_text": "", "new_text": "new file"}}
         edit = {"name": "edit_file", "arguments": {"path": "sample.txt",
                 "revision": digest(b"before\r\n"), "old_text": "before", "new_text": "after"}}
-        with patch("tasks.request_turn", side_effect=[self.turn([create, edit]), self.turn()]):
+        with patch("tasks.request_turn", side_effect=[self.turn([self.read_sample(), create, edit]), self.turn()]):
             url = self.start()
             self.wait_for(url, "completed")
         self.file.write_bytes(b"later user edit\r\n")

@@ -37,7 +37,8 @@ class RegistryTests(unittest.TestCase):
         args = {"path": "example", "revision": "new", "old_text": "", "new_text": "data"}
         for key in ("args", "arguments"):
             action = {"name": "edit_file", key: args}
-            self.assertEqual(validate(root, "edit", action["name"], action.get("args", action.get("arguments"))), args)
+            self.assertEqual(validate(root, "edit", action["name"], action.get("args", action.get("arguments"))),
+                             {**args, "replace_all": False})
         with self.assertRaisesRegex(ValueError, "unknown"):
             validate(root, "read", "read_file", {"path": "example", "extra": 1})
         with self.assertRaisesRegex(ValueError, "unavailable"):

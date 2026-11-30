@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import queue
-import re
 import signal
 import stat
 import subprocess
@@ -16,6 +15,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from edit_tools import apply_edit, normalize_newlines
 from git_tools import git_result
 from search_tools import glob_result, grep_result
 from process_tools import scrub_environment
@@ -71,6 +71,12 @@ def digest(data):
 PROJECT_MODES = frozenset({"read", "edit"})
 EDIT_MODE = frozenset({"edit"})
 FILE_PATH = Param("string", "Relative file path.")
+EDIT_PARAMS = {
+    "old_text": Param("string", "Existing text without line numbers.", max_length=MAX_FILE),
+    "new_text": Param("string", "Replacement text.", max_length=MAX_FILE),
+    "replace_all": Param("boolean", "Replace every occurrence.", required=False, default=False),
+}
+LEGACY_REVISION = Param("string", "Legacy file revision.", required=False, advertised=False)
 SPECS = {spec.name: spec for spec in (
     ToolSpec("list_files", "List immediate files and directories.", {
         "path": Param("string", "Relative directory. Use . for the root."),
@@ -111,13 +117,18 @@ SPECS = {spec.name: spec for spec in (
         "path": Param("string", "Optional relative path.", required=False),
         "ref": Param("string", "Commit ref such as HEAD.", min_length=1, max_length=100),
     }, PROJECT_MODES),
-    ToolSpec("edit_file", "Replace one unique exact string. Use revision 'new' and empty old_text to create.", {
-        "path": FILE_PATH, "revision": Param("string", "Revision returned by read_file, or new."),
-        "old_text": Param("string", "Exact existing text, without line numbers."),
-        "new_text": Param("string", "Replacement text."),
+    ToolSpec("edit_file", "Replace existing text after reading the file.", {
+        "path": FILE_PATH, **EDIT_PARAMS, "revision": LEGACY_REVISION,
+    }, EDIT_MODE, mutates_files=True),
+    ToolSpec("multi_edit", "Apply text replacements in order and write only if every edit matches.", {
+        "path": FILE_PATH, "edits": Param("array", "Edits to apply.", minimum=1, maximum=50,
+                                        items=Param("object", "One edit.", items=EDIT_PARAMS)),
+    }, EDIT_MODE, mutates_files=True),
+    ToolSpec("write_file", "Create a file or replace all content after reading the existing file.", {
+        "path": FILE_PATH, "content": Param("string", "New UTF-8 file content.", max_length=MAX_FILE),
     }, EDIT_MODE, mutates_files=True),
     ToolSpec("delete_file", "Request approval to delete a file.", {
-        "path": FILE_PATH, "revision": Param("string", "Revision returned by read_file."),
+        "path": FILE_PATH, "revision": LEGACY_REVISION,
     }, EDIT_MODE, mutates_files=True),
     # Read mode stays shell-free because there is no OS sandbox.
     ToolSpec("run_command", "Request approval to run a command in the selected project.", {
@@ -141,7 +152,7 @@ def validate(root, mode, name, args):
     return normalized
 
 
-def execute(root, mode, name, args, approved, emit, checkpoint, output_limit):
+def execute(root, mode, name, args, approved, emit, checkpoint, output_limit, reads=None):
     args = validate(root, mode, name, args)
     if name in APPROVED and not approved:
         raise ValueError("This action requires approval.")
@@ -168,8 +179,13 @@ def execute(root, mode, name, args, approved, emit, checkpoint, output_limit):
             entries.append(entry.name + ("/" if entry.is_dir() else ""))
         return {"entries": sorted(entries), "truncated": False}
     if name == "read_file":
-        return read_file(root, path, args, output_limit)
-    return change_file(root, path, name, args)
+        result = read_file(root, path, args, output_limit)
+        if reads is not None:
+            reads[result["path"]] = result["revision"]
+        return result
+    if path != root / Path(args["path"]):
+        raise ValueError("File mutations must use the actual path without symlinks.")
+    return change_file(root, path, name, args, reads)
 
 
 def read_file(root, path, args, output_limit):
@@ -199,52 +215,85 @@ def read_file(root, path, args, output_limit):
             "total_lines": len(lines), "truncated": truncated, "next_start_line": end + 1 if truncated else None}
 
 
-def change_file(root, path, name, args):
-    creating = name == "edit_file" and args["revision"] == "new"
+def change_file(root, path, name, args, reads=None):
+    relative = path.relative_to(root).as_posix()
+    legacy = args.get("revision")
+    legacy_create = name == "edit_file" and legacy == "new"
+    creating = legacy_create or (name == "write_file" and not path.exists())
+    if legacy_create and args["old_text"]:
+        raise ValueError("New files require empty old_text.")
+    if creating and path.exists():
+        raise FileExistsError("This file already exists.")
+    if not creating and not path.exists() and name in ("edit_file", "multi_edit"):
+        raise ValueError("File does not exist. Use write_file to create it.")
     data = b"" if creating else read_bytes(path)
     original_mode = None if creating else path.stat().st_mode
-    if not creating and digest(data) != args["revision"]:
-        raise ValueError("File changed since it was read. Read the current version first.")
-    original = data.decode("utf-8")
-    before = original.replace("\r\n", "\n")
+    before_revision = None if creating else digest(data)
+    tracked = (reads or {}).get(relative)
+    if not creating:
+        if (tracked is not None and tracked != before_revision
+                or legacy is not None and legacy != before_revision):
+            raise ValueError("The file changed since you last read it. Read it again.")
+        if tracked is None and name != "delete_file" and not (reads is None and legacy):
+            raise ValueError("Read the file first with read_file.")
+    try:
+        original = data.decode("utf-8")
+        if "\0" in original:
+            raise UnicodeError()
+    except UnicodeError:
+        if name != "delete_file":
+            raise ValueError("Cannot edit a binary or non-UTF-8 file.") from None
+        original = "[Binary or non-UTF-8 file]"
+    information = {}
     if name == "delete_file":
-        replacement = None
-        after = ""
+        replacement, updated = None, ""
     else:
-        old = args["old_text"].replace("\r\n", "\n")
-        new = args["new_text"].replace("\r\n", "\n")
-        if creating:
-            if old:
-                raise ValueError("New files require empty old_text.")
-            if path.exists():
-                raise FileExistsError("This file already exists.")
-        if creating or not original and not old:
-            updated = new
+        if name == "write_file":
+            updated = args["content"]
         else:
-            start = before.find(old)
-            if not old or start < 0 or before.find(old, start + 1) >= 0:
-                raise ValueError("old_text must match exactly once.")
-            pattern = r"\r?\n".join(re.escape(line) for line in old.split("\n"))
-            match = re.search(pattern, original)
-            newline = "\r\n" if "\r\n" in original else "\n"
-            updated = original[:match.start()] + new.replace("\n", newline) + original[match.end():]
-        after = updated.replace("\r\n", "\n")
+            edits = args["edits"] if name == "multi_edit" else [args]
+            updated = original
+            matches = []
+            for index, edit in enumerate(edits, 1):
+                try:
+                    updated, tier, count = apply_edit(updated, edit["old_text"], edit["new_text"],
+                                                      edit.get("replace_all", False))
+                    if len(updated.encode("utf-8")) > MAX_FILE:
+                        raise ValueError("Replacement exceeds the tool size limit.")
+                except ValueError as exc:
+                    if name == "multi_edit":
+                        raise ValueError(f"Edit {index} failed: {exc}") from None
+                    raise
+                matches.append({"match": tier, "replacements": count})
+            information = {"edits": matches} if name == "multi_edit" else matches[0]
         replacement = updated.encode("utf-8")
         if len(replacement) > MAX_FILE:
             raise ValueError("Replacement exceeds the tool size limit.")
-    relative = path.relative_to(root).as_posix()
-    before_revision = None if creating else digest(data)
+    if name == "write_file" and creating:
+        # Undo removes the file. Empty directories created here may remain.
+        for parent in reversed(path.parents):
+            if parent != root and parent.is_relative_to(root):
+                if resolve_path(root, str(parent.relative_to(root))) != parent:
+                    raise ValueError("File mutations must use the actual path without symlinks.")
+                parent.mkdir(exist_ok=True)
+    if resolve_path(root, relative) != path:
+        raise ValueError("The file path now points to a different location.")
     write_revision(path, before_revision, replacement, original_mode)
+    after_revision = None if replacement is None else digest(replacement)
+    if reads is not None:
+        if after_revision is not None:
+            reads[relative] = after_revision
+        else:
+            reads.pop(relative, None)
     diff = "\n".join(difflib.unified_diff(
-        before.splitlines(), after.splitlines(), fromfile=f"a/{relative}",
-        tofile=f"b/{relative}", lineterm="",
+        normalize_newlines(original).splitlines(), normalize_newlines(updated).splitlines(),
+        fromfile=f"a/{relative}", tofile=f"b/{relative}", lineterm="",
     ))
     return {
-        "changed": relative, "diff": diff, "deleted": name == "delete_file",
+        "changed": relative, "diff": diff, "deleted": name == "delete_file", **information,
         "_undo": {
             "before": None if creating else base64.b64encode(data).decode("ascii"),
-            "before_revision": before_revision, "mode": original_mode,
-            "after_revision": None if replacement is None else digest(replacement),
+            "before_revision": before_revision, "mode": original_mode, "after_revision": after_revision,
         },
     }
 

@@ -12,10 +12,10 @@ from command_policy import Permissions, evaluate, label, risk_flags, suggest_rul
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, user_message
 from task_runtime import charged, check_repetition, check_token_limit, model_output
-from task_tools import APP_DATA, APPROVED, execute, restore_file, schemas, undo_path, validate
+from task_tools import APP_DATA, APPROVED, SPECS, execute, restore_file, schemas, undo_path, validate
 
 TERMINAL = {"cancelled", "interrupted", "completed", "failed"}
-FILE_MUTATIONS = {"edit_file", "delete_file"}
+FILE_MUTATIONS = {name for name, spec in SPECS.items() if spec.mutates_files}
 TRANSITIONS = {
     "queued": {"running", "cancelled", "interrupted"},
     "running": {"waiting", "cancelling", "interrupted", "completed", "failed"},
@@ -155,7 +155,7 @@ class Tasks:
                                         "\nFiles changed: " + ", ".join(previous.get("changed", []))[:800]
                                         if previous.get("changed") else ""), "assistant")])
             data = {**config, "history": history, "messages": [user_message(provider, config["prompt"])],
-                    "pending": [], "finished": [], "changed": [], "round": 0, "answer": ""}
+                    "pending": [], "finished": [], "changed": [], "round": 0, "answer": "", "reads": {}}
             now = time.time()
             db.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
                        (task, conversation, "queued", now, now, json.dumps(data)))
@@ -255,11 +255,16 @@ class Tasks:
                 self._persist(task, data, "undo", {"path": relative})
             return {"restored": restored}
 
-    def _execute_file(self, data, root, mode, name, args, decision, emit, checkpoint, output_limit):
+    def _execute_file(self, data, root, mode, name, args, decision, emit, checkpoint, output_limit, reads):
         with self.file_lock:
-            result = execute(root, mode, name, args, decision, emit, checkpoint, output_limit)
+            result = execute(root, mode, name, args, decision, emit, checkpoint, output_limit, reads=reads)
             change = result.pop("_undo")
             relative = result["changed"]
+            if reads is None:
+                if change["after_revision"] is None:
+                    data["reads"].pop(relative, None)
+                else:
+                    data["reads"][relative] = change["after_revision"]
             records = data.setdefault("undo_files", {})
             previous = records.get(relative)
             if previous:
@@ -381,6 +386,14 @@ class Tasks:
                 if flex:
                     end += time.monotonic() - started
 
+        # Only actions that were already pending in a task saved before read tracking
+        # can use their original explicit revision without a recorded read.
+        legacy_actions = set(data.get("legacy_revision_actions", []))
+        if "reads" not in data:
+            legacy_actions.update(action["id"] for action in data.get("pending", []))
+            data["reads"] = {}
+            data["legacy_revision_actions"] = sorted(legacy_actions)
+
         while True:
             checkpoint()
             check_token_limit(data, limits)
@@ -420,11 +433,12 @@ class Tasks:
                             self._persist(task, data, "tool_started", action)
                             if name in FILE_MUTATIONS:
                                 result = self._execute_file(
-                                    data, root, mode, name, args, action.get("decision"), emit, checkpoint, limits.tool_chars
+                                    data, root, mode, name, args, action.get("decision"), emit, checkpoint, limits.tool_chars,
+                                    None if action["id"] in legacy_actions and args.get("revision") else data["reads"],
                                 )
                             else:
                                 result = execute(root, mode, name, args, action.get("decision"),
-                                                 emit, checkpoint, limits.tool_chars)
+                                                 emit, checkpoint, limits.tool_chars, reads=data["reads"])
                     except (ValueError, OSError) as exc:
                         result = {"error": str(exc)}
                 repeated = check_repetition(data, name, args, result)
@@ -432,6 +446,9 @@ class Tasks:
                     data["changed"].append(result["changed"])
                 data["finished"].append({"call": call, "result": result})
                 data["pending"].pop(0)
+                if action["id"] in legacy_actions:
+                    legacy_actions.remove(action["id"])
+                    data["legacy_revision_actions"] = sorted(legacy_actions)
                 self._persist(task, data, "tool_result", {"name": name, "id": action["id"], **result})
                 if repeated:
                     raise ValueError(f"The model repeated {name} six times with identical results.")
