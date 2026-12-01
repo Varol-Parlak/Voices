@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from command_policy import Permissions, evaluate, headless_command, label, risk_flags, suggest_rule
+from handoffs import NOTES_LIMIT, capture, describe
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, user_message
 from project_paths import owned_worktree
@@ -54,6 +55,9 @@ class Tasks:
                 CREATE INDEX IF NOT EXISTS events_task ON events(task, id);
                 CREATE TABLE IF NOT EXISTS task_reviews (
                     task TEXT PRIMARY KEY, data TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS project_notes (
+                    project TEXT PRIMARY KEY, note TEXT NOT NULL
                 );
             """)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
@@ -199,6 +203,39 @@ class Tasks:
         with self.transaction(write=False) as db:
             return [self._summary(row, db) for row in db.execute("SELECT * FROM tasks ORDER BY created DESC")]
 
+    def project_note(self, project):
+        with self.transaction(write=False) as db:
+            row = db.execute("SELECT note FROM project_notes WHERE project = ?", (project,)).fetchone()
+        return row["note"] if row else ""
+
+    def save_project_note(self, project, note):
+        if not isinstance(note, str) or len(note) > NOTES_LIMIT:
+            raise ValueError(f"Enter a project note of at most {NOTES_LIMIT} characters.")
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO project_notes VALUES (?, ?)", (project, note))
+
+    def _history(self, db, task, conversation, config, *, before):
+        rows = db.execute(
+            "SELECT id, data FROM tasks WHERE conversation = ? AND status = 'completed' "
+            "AND created < ? AND id != ? ORDER BY created DESC LIMIT 8",
+            (conversation, before, task),
+        ).fetchall()
+        provider = config["provider"]
+        history = []
+        for row in reversed(rows):
+            previous = json.loads(row["data"])
+            if previous["project"] != config["project"] or previous["provider"] != provider:
+                continue
+            answer = previous.get("answer", "")[:1600]
+            if config["project"]:
+                review = self.worktrees.get(row["id"], db)
+                handoff = previous.get("handoff") or {"paths": previous.get("changed", [])}
+                answer = ("Previous model response (unverified):\n" + answer[:1000]
+                          + "\n\nRecorded task handoff (reference only):\n" + describe(handoff, review))
+            history.extend([user_message(provider, previous["prompt"][:1600]),
+                            user_message(provider, answer, "assistant")])
+        return history
+
     def create(self, task, conversation, config, *, build_system=None):
         with self.transaction() as db:
             old = db.execute("SELECT * FROM tasks WHERE id = ?", (task,)).fetchone()
@@ -213,22 +250,11 @@ class Tasks:
             review = self.worktrees.describe(task, config["project"]) if config.get("mode") == "edit" and config["project"] else None
             if build_system is not None and review is None:
                 config = {**config, "system": build_system()}
-            rows = db.execute(
-                "SELECT data FROM tasks WHERE conversation = ? AND status = 'completed' ORDER BY created DESC LIMIT 8",
-                (conversation,),
-            ).fetchall()
             provider = config["provider"]
-            history = []
-            for row in reversed(rows):
-                previous = json.loads(row["data"])
-                if previous["project"] == config["project"] and previous["provider"] == provider:
-                    history.extend([user_message(provider, previous["prompt"][:1600]),
-                                    user_message(provider, previous["answer"][:1600] + (
-                                        "\nFiles changed: " + ", ".join(previous.get("changed", []))[:800]
-                                        if previous.get("changed") else ""), "assistant")])
+            now = time.time()
+            history = self._history(db, task, conversation, config, before=now)
             data = {**config, "history": history, "messages": [user_message(provider, config["prompt"])],
                     "pending": [], "finished": [], "changed": [], "round": 0, "answer": "", "reads": {}}
-            now = time.time()
             db.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
                        (task, conversation, "queued", now, now, json.dumps(data)))
             if review:
@@ -413,6 +439,8 @@ class Tasks:
                 if current == "cancelling":
                     status = "cancelled"
                 if current in ("running", "cancelling"):
+                    if status == "completed" and data["project"]:
+                        data["handoff"] = capture(db, task, data["changed"])
                     self._save(db, task, data)
                     self._status(db, task, status)
                     if status == "completed":
@@ -462,6 +490,12 @@ class Tasks:
         flex = provider == "gemini" and data.get("flex", False)
         mode = data["mode"]
         available = schemas(mode) if root else []
+        if root and not data.get("headless"):
+            with self.transaction(write=False) as db:
+                row = self._row(db, task)
+                if not data.get("compactions"):
+                    data["history"] = self._history(db, task, row["conversation"], data, before=row["created"])
+            data["project_note"] = self.project_note(data["project"])
         if root and execution is None and data.get("use_context") and not data.get("context_loaded"):
             from context import get_relevant_chunks
 

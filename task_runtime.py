@@ -4,7 +4,7 @@ import hashlib
 import json
 
 from context_budget import (SUMMARY_SYSTEM, clear_old, measure, selected_request,
-                            summarized_messages, summary_request)
+                            summarized_messages, summary_request, task_system)
 from limits import LimitReached
 from providers import message_text, user_message
 
@@ -90,7 +90,7 @@ def model_output(data, limits, tools, invoke, emit, persist, elapsed):
         emit("turn", {})
     while True:
         messages, size = fit_context(data, limits, tools, invoke, emit, persist, elapsed)
-        turn = invoke(data["system"], messages, tools, model_event)
+        turn = invoke(task_system(data), messages, tools, model_event)
         record_usage(data, turn, size, limits, emit, elapsed())
         # Complete calls remain usable if surrounding prose was cut off.
         if not turn.truncated or turn.calls:

@@ -244,6 +244,19 @@
   <p id="commandRulesError" role="alert"></p>
 </dialog>
 
+<dialog class="command-rules-dialog" id="projectNoteDialog" aria-labelledby="projectNoteTitle">
+  <form id="projectNoteForm">
+    <div class="command-rules-header">
+      <h2 id="projectNoteTitle">Project notes</h2>
+      <button class="action-pill-btn" type="button" id="closeProjectNote">Close</button>
+    </div>
+    <label class="project-path-label" for="projectNoteText" id="projectNoteLabel"></label>
+    <textarea id="projectNoteText" rows="6" cols="35" maxlength="2000"></textarea>
+    <p id="projectNoteError" role="alert"></p>
+    <button class="action-pill-btn" type="submit" id="saveProjectNote">Save note</button>
+  </form>
+</dialog>
+
 <dialog class="command-rules-dialog" id="addProjectDialog" aria-labelledby="addProjectTitle">
   <form id="addProjectForm">
     <div class="command-rules-header">

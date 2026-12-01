@@ -93,6 +93,24 @@ def create_app(database=None, *, permissions=None):
             raise ValueError("Select a configured project folder.")
         return jsonify(rules=tasks.permissions.listing(project))
 
+    @app.get("/api/project-note")
+    def get_project_note():
+        project = request.args.get("project")
+        if project not in project_options():
+            raise ValueError("Select a configured project folder.")
+        return jsonify(note=tasks.project_note(project))
+
+    @app.put("/api/project-note")
+    def set_project_note():
+        data = request.get_json()
+        if not isinstance(data, dict) or not isinstance(data.get("project"), str):
+            raise ValueError("Select a configured project folder.")
+        project = data["project"]
+        if project not in project_options():
+            raise ValueError("Select a configured project folder.")
+        tasks.save_project_note(project, data.get("note"))
+        return jsonify(note=data["note"])
+
     @app.delete("/api/permissions")
     def permission_remove():
         data = request.get_json()

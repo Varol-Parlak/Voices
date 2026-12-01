@@ -313,6 +313,13 @@ function renderProjectMenu() {
       }));
     }
   }
+  if (state.project) {
+    const notes = createPopoverItem("Project notes", "", false, () => run(openProjectNote));
+    notes.setAttribute("role", "menuitem");
+    notes.removeAttribute("aria-checked");
+    menu.append(notes);
+  }
+
   const add = createPopoverItem("Add project", "Register an existing folder", false, () => {
     byId("addProjectError").textContent = "";
     addProjectDialog.showModal();
@@ -1522,6 +1529,39 @@ byId("commandRulesBtn").addEventListener("click", () => run(async () => {
   renderRules(project, result.rules);
   commandRulesDialog.showModal();
 }));
+
+const projectNoteDialog = byId("projectNoteDialog");
+
+async function openProjectNote() {
+  const project = state.project;
+  const result = await api(`/api/project-note?${new URLSearchParams({ project })}`);
+  if (state.project !== project || projectNoteDialog.open) return;
+  projectNoteDialog.dataset.project = project;
+  byId("projectNoteLabel").textContent = projectName(project);
+  byId("projectNoteText").value = result.note;
+  byId("projectNoteError").textContent = "";
+  projectNoteDialog.showModal();
+}
+
+byId("closeProjectNote").addEventListener("click", () => projectNoteDialog.close());
+byId("projectNoteForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = byId("saveProjectNote");
+  const errorBox = byId("projectNoteError");
+  button.disabled = true;
+  errorBox.textContent = "";
+  try {
+    await api("/api/project-note", {
+      project: projectNoteDialog.dataset.project,
+      note: byId("projectNoteText").value,
+    }, "PUT");
+    projectNoteDialog.close();
+  } catch (error) {
+    errorBox.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 /* Event Bindings */
 byId("closeAddProject").addEventListener("click", () => addProjectDialog.close());

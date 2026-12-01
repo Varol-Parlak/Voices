@@ -50,6 +50,12 @@ The sidebar groups saved tasks by conversation. **New chat** starts another conv
 
 For a supported Gemini model, turn on **Flex (50% off)** next to the model picker to use Google's discounted inference tier. The browser tab remembers the toggle, and each new task uses the setting at send time. You can change it between turns in the same conversation. Voices allows up to 15 minutes per Flex attempt and retries HTTP 429 and 503 up to four times on Flex. Time spent on Flex requests and retry waits is excluded from the task's normal execution budget.
 
+## Project notes and task handoffs
+
+Open **Project notes** in the project menu to maintain up to 2,000 characters of project context. Web tasks receive the note as reference material. The current request and repository instructions take precedence. Approval comes from the normal policy.
+
+Follow-up requests in the same project, conversation and provider can see prior handoffs within the conversation history budget. Handoffs show recorded paths, command exit codes and the current worktree review state. Check the current checkout before relying on earlier changes.
+
 ## Review Git edits
 
 The task worktree starts at the selected repository's committed HEAD. Uncommitted origin files, its index, ignored dependencies and origin index excerpts stay out of the task checkout. If the selected project is a subdirectory, structured tools remain scoped to that folder. Install any missing dependencies in the task checkout through the normal approval flow. **Continue** reuses the worktree after a stop or interruption.
