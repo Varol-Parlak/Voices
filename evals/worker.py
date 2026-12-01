@@ -4,12 +4,13 @@ import json
 import sys
 from pathlib import Path
 
-from evals.cases import CASES, PAGED_MARKER, RETEST_COMMAND
+from evals.cases import CASES, DOCS_MARKER, DOCS_URL, PAGED_MARKER, RETEST_COMMAND
+from explorers import SYSTEM as EXPLORER_SYSTEM
 from providers import ModelTurn
 from voices_cli import run_headless
 
 
-def scripted_model(case):
+def scripted_model(case, exploration=False):
     turns = []
 
     def call(name, **arguments):
@@ -26,6 +27,17 @@ def scripted_model(case):
         for start in (1, 1001, 2001):
             call("read_file", path="journal.txt", start_line=start, limit=1000)
         answer = f"The final marker is {PAGED_MARKER}."
+    if case.check in ("broad-investigation", "small-investigation"):
+        paths = [path for path in case.files if "/archive/" not in path]
+        if exploration and case.check == "broad-investigation":
+            turns.append([{"name": "spawn_agent", "arguments": {"instructions": path}} for path in paths])
+        else:
+            for path in paths:
+                call("read_file", path=path)
+        answer = " ".join(case.files[path].strip() for path in paths)
+    if case.check == "documentation-lookup":
+        call("web_fetch", url=DOCS_URL)
+        answer = f"The format marker is {DOCS_MARKER}."
     if case.check == "retest":
         call("run_command", command=RETEST_COMMAND)
     for path, content in case.expected_edits.items():
@@ -45,9 +57,16 @@ def scripted_model(case):
         answer = "The first test failed. The test passed after correcting increment."
     script = iter(turns)
 
-    def turn(_provider, _model, _system, _messages, tools, emit, checkpoint, _output, **_options):
+    def turn(_provider, _model, system, messages, tools, emit, checkpoint, _output, **_options):
         checkpoint()
         usage = {"input": 120, "output": 20, "cached": 0, "thoughts": 0, "total": 140}
+        if system == EXPLORER_SYSTEM:
+            path = messages[0]["content"]
+            if len(messages) == 1:
+                calls = [{"name": "read_file", "arguments": {"path": path}}]
+                return ModelTurn({"role": "assistant", "tool_calls": [{"function": item} for item in calls]},
+                                 calls, usage)
+            return ModelTurn({"role": "assistant", "content": f"{path}:1 {case.files[path].strip()}"}, [], usage)
         if not tools:
             return ModelTurn({"role": "assistant", "content": "Continue the current fixture task."}, [], usage)
         calls = next(script, [])
@@ -71,7 +90,8 @@ def task_evidence(events):
             call = data["call"]
             commands[data["id"]] = call.get("args", call.get("arguments", {})).get("command")
         if event["kind"] == "tool_result":
-            result = {key: data[key] for key in ("name", "path", "start_line", "end_line", "changed", "exit_code")
+            result = {key: data[key] for key in ("name", "path", "start_line", "end_line", "changed", "exit_code",
+                                              "untrusted", "status")
                       if key in data}
             if data["id"] in commands:
                 result["is_retest_command"] = commands[data["id"]] == RETEST_COMMAND
@@ -79,17 +99,28 @@ def task_evidence(events):
     return evidence
 
 
+def fixture_documentation(url, _deadline, checkpoint, *, output_limit):
+    checkpoint()
+    if url != DOCS_URL:
+        raise ValueError("Unexpected documentation fixture URL.")
+    return {"url": url, "content_type": "text/plain", "text": DOCS_MARKER[:output_limit],
+            "untrusted": True, "truncated": output_limit < len(DOCS_MARKER)}
+
+
 def main():
     request = json.load(sys.stdin.buffer)
     case = CASES[request["case"]]
     scripted = request["provider"] == "scripted"
+    exploration = request.get("exploration") == "on"
     command = RETEST_COMMAND if case.check == "retest" and (scripted or request["trust_project_code"]) else None
     task = run_headless(
         {"project": request["project"], "provider": request["provider"], "model": request["model"],
-         "mode": "edit", "prompt": case.prompt, "flex": request["tier"] == "flex"},
+         "mode": "edit", "prompt": case.prompt, "flex": request["tier"] == "flex",
+         "exploration": exploration, "explorer_model": request.get("explorer_model")},
         prefixes=(command,) if command else (), max_total_tokens=request["max_total_tokens"], seed=request["seed"],
-        model_request=scripted_model(case) if scripted else None, eval_mode=True, exact_command=command,
-        state_parent=Path.cwd(),
+        model_request=scripted_model(case, exploration) if scripted else None, eval_mode=True, exact_command=command,
+        state_parent=Path.cwd(), documentation_fixture=(DOCS_URL, fixture_documentation)
+        if scripted and case.check == "documentation-lookup" else None,
     )
     task["evidence"] = task_evidence(task.pop("events"))
     del task["task"]

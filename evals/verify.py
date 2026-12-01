@@ -6,7 +6,7 @@ import re
 import sys
 from pathlib import Path
 
-from evals.cases import PAGED_MARKER
+from evals.cases import DOCS_MARKER, PAGED_MARKER
 from process_tools import ProcessTimeout, bounded_process, scrub_environment
 
 MAX_FIXTURE_BYTES = 1_000_000
@@ -106,4 +106,15 @@ def verify(case, project, control, task, *, trust_project_code=False):
             return "fail", "The answer or observed paging did not reach the final marker."
     if case.check == "retest" and not retested(evidence):
         return "fail", "Expected a failed check, a fix, and a passing repeat in that order."
+    markers = {
+        "broad-investigation": ("ALDER-PRIMARY", "WILLOW-RETRY", "BIRCH-FORMAT"),
+        "small-investigation": ("CEDAR-SAFE",),
+        "documentation-lookup": (DOCS_MARKER,),
+    }
+    if any(marker not in answer for marker in markers.get(case.check, ())):
+        return "fail", "The answer did not report all expected reference values."
+    if case.check == "documentation-lookup" and not any(
+        item["name"] == "web_fetch" and item.get("untrusted") for item in evidence
+    ):
+        return "fail", "Expected an observed documentation fetch after approval."
     return "pass", "Observed outcome matched the fixture."

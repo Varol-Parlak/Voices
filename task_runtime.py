@@ -12,7 +12,8 @@ USAGE_KEYS = ("input", "output", "thoughts", "cached", "total")
 
 
 def charged(usage):
-    return max(0, usage.get("input", 0) - usage.get("cached", 0)) + usage.get("output", 0) + usage.get("thoughts", 0)
+    return (max(0, usage.get("input", 0) - usage.get("cached", 0)) + usage.get("output", 0)
+            + usage.get("thoughts", 0) + usage.get("reservation_charge", 0))
 
 
 def check_token_limit(data, limits):
@@ -26,10 +27,15 @@ def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
     observed = turn.usage or {}
     usage["reported"] = usage.get("reported", False) or bool(observed)
     observations = usage.setdefault("observations", {})
+    lead = data.setdefault("lead_usage", {})
+    lead_observations = lead.setdefault("observations", {})
+    lead["turns"] = lead.get("turns", 0) + 1
     for key in USAGE_KEYS:
         usage[key] = usage.get(key, 0) + observed.get(key, 0)
+        lead[key] = lead.get(key, 0) + observed.get(key, 0)
         if key in observed:
             observations[key] = observations.get(key, 0) + 1
+            lead_observations[key] = lead_observations.get(key, 0) + 1
     if calibrate and observed.get("input", 0):
         usage["last_input"] = observed["input"]
         usage["last_chars"] = size.chars

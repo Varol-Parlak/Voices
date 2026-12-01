@@ -44,7 +44,8 @@ def usage_totals(usage):
 
 
 def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_request=None,
-                 eval_mode=False, exact_command=None, state_parent=None, on_event=lambda event: None):
+                 eval_mode=False, exact_command=None, state_parent=None, on_event=lambda event: None,
+                 documentation_fixture=None):
     config, system = prepare_task(
         data, projects=(lambda: {}) if eval_mode else cli_projects,
         models=model_catalog, voices=voice_options, allow_explicit_project=True,
@@ -72,7 +73,8 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
     with state_context as directory:
         state = Path(directory)
         tasks = Tasks(state / "tasks.sqlite3", state / "permissions.json", model_request=model_request,
-                      worktree_home=private_root / "trees" if git_edit else None)
+                      worktree_home=private_root / "trees" if git_edit else None,
+                      documentation_fetch=documentation_fixture[1] if documentation_fixture else None)
         tasks.create(task, conversation, config, build_system=system)
         cursor, cancel_deadline = 0, None
         while True:
@@ -90,7 +92,10 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
                     status = "cancelled"
                     break
                 if status == "waiting" and cancel_deadline is None:
-                    tasks.decide(task, summary["approval"]["id"], False)
+                    action = summary["approval"]
+                    approved = bool(eval_mode and documentation_fixture and action["call"]["name"] == "web_fetch"
+                                    and action.get("fetch_url") == documentation_fixture[0])
+                    tasks.decide(task, action["id"], approved)
                 time.sleep(0.025)
             except KeyboardInterrupt:
                 tasks.cancel(task)
@@ -103,7 +108,25 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
             "model": config["model"], "tier": "flex" if config["flex"] else "standard",
             "seed": seed, "answer": answer, "changed": summary["changed"], "rounds": summary["rounds"],
             "tokens": usage_totals(summary["usage"]), "latency_seconds": time.monotonic() - start,
+            "model_usage": model_usage(summary),
             "events": events, **({"review": summary["review"]} if "review" in summary else {})}
+
+
+def model_usage(summary):
+    records = [{"role": "lead", "model": summary["model"], "usage": summary["lead_usage"]}]
+    for child in summary.get("explorers", []):
+        records.append({"role": "explorer", "model": child["model"], "usage": child["usage"]})
+    totals = {}
+    for record in records:
+        usage = record["usage"]
+        aggregate = totals.setdefault((record["role"], record["model"]), {"turns": 0, "observations": {}})
+        aggregate["turns"] += usage.get("turns", 0)
+        for key in USAGE_KEYS:
+            aggregate[key] = aggregate.get(key, 0) + usage.get(key, 0)
+            observations = aggregate["observations"]
+            observations[key] = observations.get(key, 0) + usage.get("observations", {}).get(key, 0)
+    return [{"role": role, "model": model, "tokens": usage_totals(usage)}
+            for (role, model), usage in totals.items()]
 
 
 def cli_projects():
@@ -148,6 +171,8 @@ def main(argv=None):
     run.add_argument("--tier", choices=("standard", "flex"), default="standard")
     run.add_argument("--voice")
     run.add_argument("--no-context", action="store_true")
+    run.add_argument("--exploration", action="store_true")
+    run.add_argument("--explorer-model", help="Optional explorer model from the selected provider.")
     run.add_argument("--auto-approve-prefix", action="append", default=[], metavar="COMMAND")
     run.add_argument("--max-total-tokens", type=nonnegative)
     run.add_argument("--seed", type=int)

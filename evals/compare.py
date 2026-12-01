@@ -42,6 +42,12 @@ def compare_reports(old, new):
     mode_changed = old["kind"] != new["kind"] or (
         old["execution"].get("trust_project_code") != new["execution"].get("trust_project_code")
     )
+    exploration = any(report["execution"].get("exploration") for report in (old, new))
+    if exploration:
+        mode_changed |= any(
+            old["execution"].get(key) != new["execution"].get(key)
+            for key in ("provider", "model", "tier", "seed", "max_total_tokens", "timeout")
+        )
     cases = []
     for case in sorted(before.keys() | after.keys()):
         old_runs, new_runs = before.get(case, {}), after.get(case, {})
@@ -52,6 +58,9 @@ def compare_reports(old, new):
                 outcome = "unpaired"
             elif mode_changed or a["fixture_revision"] != b["fixture_revision"]:
                 outcome = "incompatible"
+            elif exploration and any(run.get("verifier") not in ("pass", "fail") or
+                                     run.get("result") != "completed" for run in (a, b)):
+                outcome = "inconclusive"
             elif a["passed"] and not b["passed"]:
                 outcome = "regression"
             elif not a["passed"] and b["passed"]:
@@ -64,6 +73,20 @@ def compare_reports(old, new):
         cases.append({"case": case, "old": len(old_runs), "new": len(new_runs), "counts": counts,
                       "outcomes": changed})
     return cases
+
+
+def exploration_totals(report):
+    by_model = defaultdict(list)
+    for run in report["runs"]:
+        for item in run.get("model_usage", []):
+            by_model[(item["role"], item["model"])].append(item["tokens"])
+    totals = {}
+    for key, rows in by_model.items():
+        totals[key] = {}
+        for token in rows[0]:
+            values = [row.get(token) for row in rows]
+            totals[key][token] = sum(values) if all(value is not None for value in values) else None
+    return totals
 
 
 def main(argv=None):
@@ -81,12 +104,21 @@ def main(argv=None):
         execution = report["execution"]
         print(f"{title}: {report['kind']} {execution['provider']}/{execution['model']} "
               f"({execution['tier']}), harness {report.get('harness_revision') or 'unknown'}")
+        if execution.get("exploration"):
+            runs = report["runs"]
+            verified = sum(run["passed"] for run in runs)
+            seconds = sum(run.get("latency_seconds", 0) for run in runs)
+            print(f"  Exploration {execution['exploration']}, verified {verified}/{len(runs)}, {seconds:.2f}s total")
+            for (role, model), tokens in exploration_totals(report).items():
+                amounts = ", ".join(f"{key}: {value if value is not None else 'unknown'}"
+                                    for key, value in tokens.items())
+                print(f"  {role} {model}: {amounts}")
     print()
     for case in cases:
         c = case["counts"]
         print(f"{case['case']} ({case['old']} to {case['new']} repeats): "
               f"{c['regression']} regressions, {c['improvement']} improvements, {c['unchanged']} unchanged, "
-              f"{c['incompatible']} incompatible, {c['unpaired']} unpaired")
+              f"{c['incompatible']} incompatible, {c['unpaired']} unpaired, {c['inconclusive']} inconclusive")
         for repeat, outcome in case["outcomes"]:
             print(f"  Repeat {repeat}: {outcome}")
     return 0

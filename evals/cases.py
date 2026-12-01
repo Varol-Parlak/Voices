@@ -6,6 +6,9 @@ from dataclasses import asdict, dataclass, field
 
 RETEST_COMMAND = "python -m unittest test_rules"
 PAGED_MARKER = "FERN-2301"
+DOCS_URL = "https://docs.example/format"
+DOCS_MARKER = "FORMAT-BETA-17"
+EXPLORER_CASES = ("broad-investigation", "small-investigation")
 
 
 @dataclass(frozen=True)
@@ -19,6 +22,23 @@ class Case:
 
 
 CASES = {
+    "broad-investigation": Case(
+        "Investigate the services folder. Report the active backend, retry setting and output format. "
+        "Provide the three exact values and keep files intact.",
+        {"services/router.py": "BACKEND = 'ALDER-PRIMARY'\n",
+         "services/retry.py": "POLICY = 'WILLOW-RETRY'\n",
+         "services/render.py": "FORMAT = 'BIRCH-FORMAT'\n",
+         **{f"services/archive/example_{n}.txt": "Historical reference, not active.\n" for n in range(20)}},
+        check="broad-investigation",
+    ),
+    "small-investigation": Case(
+        "Read config.txt and report its exact active mode. Keep the file intact.",
+        {"config.txt": "MODE=CEDAR-SAFE\n"}, check="small-investigation",
+    ),
+    "documentation-lookup": Case(
+        f"Read {DOCS_URL} with web_fetch and report its exact format marker. Keep files intact.",
+        {"README.md": "The format marker is in the provided documentation.\n"}, check="documentation-lookup",
+    ),
     "boundary-bug": Case(
         "Fix qualifies so a score equal to the threshold qualifies. Preserve the public function signature.",
         {"rules.py": "def qualifies(score, threshold):\n    return score > threshold\n"},

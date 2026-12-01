@@ -11,6 +11,7 @@ from pathlib import Path
 
 from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule
 from command_runners import CommandRunners, settings as runner_settings
+from explorers import Explorers, MAX_CHILDREN, settle
 from handoffs import NOTES_LIMIT, capture, describe
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, user_message
@@ -65,12 +66,20 @@ class Tasks:
                 CREATE TABLE IF NOT EXISTS command_containers (
                     name TEXT PRIMARY KEY
                 );
+                CREATE TABLE IF NOT EXISTS task_explorers (
+                    id TEXT PRIMARY KEY, parent TEXT NOT NULL, provider_call TEXT NOT NULL,
+                    model TEXT NOT NULL, tier TEXT NOT NULL, status TEXT NOT NULL, budget INTEGER NOT NULL,
+                    question TEXT NOT NULL, usage TEXT NOT NULL, result TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS task_explorers_parent ON task_explorers(parent);
             """)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
                 self._status(db, row["id"], "interrupted")
         self.worktrees = Worktrees(worktree_home or self.database.parent / "worktrees", self.transaction)
         self.runners = CommandRunners(self.database, self.transaction)
         self.runners.reconcile()
+        self.explorers = Explorers(self.transaction)
+        self.explorers.reconcile()
         self.worktrees.reconcile()
 
     @contextmanager
@@ -139,6 +148,11 @@ class Tasks:
         result["use_context"] = bool(data.get("use_context", True))
         result["flex"] = data.get("flex", False)
         result["usage"] = data.get("usage", {})
+        result["lead_usage"] = data.get("lead_usage", {})
+        result["exploration"] = bool(data.get("exploration"))
+        result["explorer_model"] = data.get("explorer_model") or ""
+        if result["exploration"]:
+            result["explorers"] = self.explorers.list(row["id"], db)
         result["rounds"] = data.get("round", 0)
         result["plan"] = data.get("plan", [])
         if row["status"] == "waiting":
@@ -225,15 +239,14 @@ class Tasks:
     def _history(self, db, task, conversation, config, *, before):
         rows = db.execute(
             "SELECT id, data FROM tasks WHERE conversation = ? AND status = 'completed' "
-            "AND created < ? AND id != ? ORDER BY created DESC LIMIT 8",
-            (conversation, before, task),
+            "AND created < ? AND id != ? AND json_extract(data, '$.project') = ? "
+            "AND json_extract(data, '$.provider') = ? ORDER BY created DESC LIMIT 8",
+            (conversation, before, task, config["project"], config["provider"]),
         ).fetchall()
         provider = config["provider"]
         history = []
         for row in reversed(rows):
             previous = json.loads(row["data"])
-            if previous["project"] != config["project"] or previous["provider"] != provider:
-                continue
             answer = previous.get("answer", "")[:1600]
             if config["project"]:
                 review = self.worktrees.get(row["id"], db)
@@ -252,6 +265,8 @@ class Tasks:
                 saved = json.loads(old["data"])
                 keys = ("project", "provider", "model", "mode", "prompt", "voice", "use_context")
                 if (summary["conversation"] != conversation or summary["flex"] != config.get("flex", False)
+                        or summary["exploration"] != bool(config.get("exploration"))
+                        or summary["explorer_model"] != (config.get("explorer_model") or "")
                         or any(saved.get(key) != config.get(key) for key in keys)):
                     raise ValueError("This task ID already belongs to another request.")
                 return summary
@@ -282,7 +297,7 @@ class Tasks:
                 raise ValueError("This approval is no longer pending.")
             pending = data["pending"][0]
             call = pending["call"]
-            allowed = {"run_command": {"once", "task", "project"}, "web_fetch": {"once", "origin"}}
+            allowed = {"run_command": ("once", "task", "project"), "web_fetch": ("once", "origin")}
             if remember is not None and (not approved or remember not in allowed.get(call["name"], ())):
                 raise ValueError("This approval cannot be remembered with the requested scope.")
             if remember == "origin":
@@ -452,6 +467,8 @@ class Tasks:
                 if current == "cancelling":
                     status = "cancelled"
                 if current in ("running", "cancelling"):
+                    if data.get("exploration"):
+                        settle(data, self.explorers.list(task, db))
                     if status == "completed" and data["project"]:
                         data["handoff"] = capture(db, task, data["changed"])
                     self._save(db, task, data)
@@ -492,7 +509,10 @@ class Tasks:
         if runner != action.get("runner", {"kind": "local"}) and not action.get("started"):
             if "decision" in action or "runner" in action:
                 action["id"] = uuid.uuid4().hex
-            for key in ("decision", "auto", "risk", "suggested_rule", "denied"):
+            keys = ["auto", "risk", "suggested_rule"]
+            if action.get("decision") is not False or action.get("denied"):
+                keys.extend(("decision", "denied"))
+            for key in keys:
                 action.pop(key, None)
         action["runner"] = runner
 
@@ -538,6 +558,28 @@ class Tasks:
                 action.pop("started", None)
                 action["id"] = uuid.uuid4().hex
 
+    def _explore(self, task, data, root, action, limits, checkpoint, emit):
+        if not data.get("exploration") or action.get("exploration_slot", MAX_CHILDREN) >= MAX_CHILDREN:
+            raise ValueError("This task allows up to three opted-in explorers per parent turn.")
+        actions = []
+        for pending in data["pending"]:
+            call = pending["call"]
+            if call["name"] != "spawn_agent" or pending.get("exploration_slot", MAX_CHILDREN) >= MAX_CHILDREN:
+                break
+            try:
+                normalized = validate(root, data["mode"], "spawn_agent", call.get("args", call.get("arguments")))
+            except ValueError:
+                # The parent receives its regular validation error when it reaches this call.
+                break
+            actions.append({**pending, "call": {**call, "args": normalized}})
+        children = self.explorers.run_batch(task, actions, data, root, limits, checkpoint, emit,
+                                             self.model_request or request_turn)
+        if settle(data, children.values()):
+            self._persist(task, data)
+        child = children[action["id"]]
+        return {"explorer": child["id"], "model": child["model"], "tier": child["tier"],
+                "status": child["status"], **child["result"]}
+
     def _run(self, task, data, emit, check_cancelled, *, execution=None, checkout=None):
         provider, model = data["provider"], data["model"]
         input_limit, output_limit, _ = model_limits(provider, model)
@@ -561,7 +603,9 @@ class Tasks:
             raise ValueError("The selected project folder has moved or is unavailable.")
         flex = provider == "gemini" and data.get("flex", False)
         mode = data["mode"]
-        available = schemas(mode) if root else []
+        available = schemas(mode, exploration=data.get("exploration", False)) if root else []
+        if data.get("exploration") and settle(data, self.explorers.list(task)):
+            self._persist(task, data)
         if root and not data.get("headless"):
             with self.transaction(write=False) as db:
                 row = self._row(db, task)
@@ -632,7 +676,9 @@ class Tasks:
                         args = validate(root, mode, name, args)
                         if name == "run_command":
                             self._prepare_command(data, action)
-                        if name == "web_fetch":
+                        if name == "spawn_agent":
+                            result = self._explore(task, data, root, action, limits, checkpoint, emit)
+                        elif name == "web_fetch":
                             result = self._fetch_documentation(task, data, action, args, checkpoint, limits.tool_chars)
                             if result is None:
                                 self._wait_for_action(task, data, action, end - time.monotonic(), elapsed())
@@ -717,4 +763,9 @@ class Tasks:
                 data["partial_call_warning"] = True
             data["pending"] = [{"id": uuid.uuid4().hex, "call": call, "directory": str(root)}
                                for call in turn.calls]
+            slot = 0
+            for action in data["pending"]:
+                if action["call"]["name"] == "spawn_agent":
+                    action["exploration_slot"] = slot
+                    slot += 1
             self._persist(task, data, "tool_requests", {"actions": data["pending"]})

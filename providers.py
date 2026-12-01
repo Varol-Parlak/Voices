@@ -44,17 +44,19 @@ def model_catalog():
 
 
 def request_turn(provider, model, system, messages, tools, emit, checkpoint, max_output, *, flex=False,
-                 num_ctx=16384, thinking=None, seed=None):
+                 num_ctx=16384, thinking=None, seed=None, request_timeout=None):
     if provider == "gemini":
         return _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, flex=flex,
-                            thinking=thinking, seed=seed)
+                            thinking=thinking, seed=seed, request_timeout=request_timeout)
     if provider == "ollama":
-        return _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, num_ctx=num_ctx, seed=seed)
+        return _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output,
+                            num_ctx=num_ctx, seed=seed, request_timeout=request_timeout)
     raise ValueError("Unknown model provider.")
 
 
-def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *, num_ctx=16384, seed=None):
-    client = ollama.Client(host=OLLAMA_URL, timeout=90)
+def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *, num_ctx=16384, seed=None,
+                 request_timeout=None):
+    client = ollama.Client(host=OLLAMA_URL, timeout=request_timeout or 90)
     try:
         metadata = client.show(model)
         if model.endswith((":cloud", "-cloud")) or getattr(metadata, "remote_model", None):
@@ -99,7 +101,8 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *
     return ModelTurn(message, [call["function"] for call in calls], usage, truncated)
 
 
-def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *, flex, thinking=None, seed=None):
+def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *, flex, thinking=None, seed=None,
+                 request_timeout=None):
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise ValueError("Set GEMINI_API_KEY on the server to use Gemini.")
@@ -112,10 +115,11 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *
         for tool in tools
     ]
     flex_options = {}
+    timeout = int(request_timeout * 1000) if request_timeout else FLEX_TIMEOUT_MS if flex else 90_000
     if flex:
         if "service_tier" not in types.GenerateContentConfig.model_fields:
             raise ValueError("Gemini Flex requires google-genai 1.70 or newer. Update the requirements and restart Voices.")
-        flex_options = {"service_tier": "flex", "http_options": {"timeout": FLEX_TIMEOUT_MS}}
+        flex_options = {"service_tier": "flex", "http_options": {"timeout": timeout}}
     if thinking is not None:
         _, _, supports_thinking = model_limits("gemini", model)
         if supports_thinking is not False:
@@ -131,7 +135,6 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *
     )
     contents = [types.Content.model_validate(item) for item in messages]
     attempts = 1 + (FLEX_MAX_RETRIES if flex else 0)
-    timeout = FLEX_TIMEOUT_MS if flex else 90_000
     try:
         with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout)) as client:
             for attempt in range(1, attempts + 1):

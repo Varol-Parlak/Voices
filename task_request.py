@@ -57,6 +57,15 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
     flex = data.get("flex", False)
     if type(flex) is not bool:
         raise ValueError("Flex must be a boolean.")
+    exploration, explorer_model = data.get("exploration", False), data.get("explorer_model")
+    explorer_model = "" if explorer_model is None else explorer_model
+    if type(exploration) is not bool or not isinstance(explorer_model, str) or len(explorer_model) > 199:
+        raise ValueError("Select valid explorer options.")
+    if exploration and explorer_model:
+        if provider == "gemini" and explorer_model not in models()["gemini"]:
+            raise ValueError("Select an explorer from the configured Gemini models.")
+        if provider == "ollama" and explorer_model.endswith((":cloud", "-cloud")):
+            raise ValueError("Select an Ollama explorer installed locally.")
     mode, project, prompt = data.get("mode"), data.get("project"), data.get("prompt")
     if mode not in ("read", "edit") or type(project) is not str:
         raise ValueError("Select a permission mode and project.")
@@ -75,5 +84,6 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
 
     config = {"provider": provider, "model": model, "mode": mode, "project": project,
               "flex": provider == "gemini" and flex, "goal": goal, "voice": voice,
-              "prompt": prompt, "use_context": use_context}
+              "prompt": prompt, "use_context": use_context,
+              "exploration": bool(project and exploration), "explorer_model": explorer_model if project and exploration else ""}
     return config, lambda: render_system(config, project or None, voices=voices, build_prompt=build_prompt)

@@ -244,6 +244,18 @@
   <p id="commandRulesError" role="alert"></p>
 </dialog>
 
+<dialog class="command-rules-dialog" id="explorerDialog" aria-labelledby="explorerTitle">
+  <form id="explorerForm">
+    <div class="command-rules-header">
+      <h2 id="explorerTitle">Read-only explorers</h2>
+      <button class="action-pill-btn" type="button" id="closeExplorerSettings">Close</button>
+    </div>
+    <p><label><input type="checkbox" id="enableExplorers"> Enable for new tasks</label></p>
+    <p><label for="explorerModel">Explorer model</label> <select id="explorerModel"></select></p>
+    <button class="action-pill-btn" type="submit">Save explorer settings</button>
+  </form>
+</dialog>
+
 <dialog class="command-rules-dialog" id="runnerDialog" aria-labelledby="runnerTitle">
   <form id="runnerForm">
     <div class="command-rules-header">

@@ -9,7 +9,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from evals.cases import CASES, fixture_revision
+from evals.cases import CASES, EXPLORER_CASES, fixture_revision
 from evals.verify import verify
 from git_tools import git
 from process_tools import ProcessTimeout, bounded_process, scrub_environment
@@ -96,6 +96,7 @@ def run_case(case_id, repeat, settings):
                     failure = f"task_{result}"
                 record.update(result=result, verifier=outcome, verifier_reason=reason, failure_category=failure,
                               passed=failure is None, rounds=task["rounds"], tokens=task["tokens"],
+                              model_usage=task.get("model_usage", []),
                               tools=dict(sorted(Counter(item["name"] for item in task["evidence"]).items())))
         except ProcessTimeout:
             record["failure_category"] = "timeout"
@@ -123,6 +124,8 @@ def main(argv=None):
     parser.add_argument("--model")
     parser.add_argument("--tier", choices=("standard", "flex"), default="standard")
     parser.add_argument("--seed", type=int)
+    parser.add_argument("--exploration", choices=("off", "on"))
+    parser.add_argument("--explorer-model")
     parser.add_argument("--max-total-tokens", type=positive, default=25_000)
     parser.add_argument("--timeout", type=positive, default=120, help="Wall-clock seconds per task.")
     parser.add_argument("--output", type=Path)
@@ -148,10 +151,16 @@ def main(argv=None):
             parser.error("Select a Gemini model configured in VOICES_GEMINI_MODELS.")
     if args.provider == "scripted" and args.model not in (None, "replay-v1"):
         parser.error("The scripted provider uses model replay-v1.")
-    cases = list(dict.fromkeys(args.case or CASES))
+    if args.explorer_model and args.exploration != "on":
+        parser.error("Specify --exploration on to select an explorer model.")
+    defaults = EXPLORER_CASES if args.exploration else CASES
+    cases = list(dict.fromkeys(args.case or (case for case in defaults if not live or case != "documentation-lookup")))
+    if live and "documentation-lookup" in cases:
+        parser.error("The documentation lookup is a scripted fixture.")
     settings = {"provider": args.provider, "model": args.model or "replay-v1", "tier": args.tier,
                 "seed": args.seed, "max_total_tokens": args.max_total_tokens, "timeout": args.timeout,
-                "trust_project_code": args.trust_project_code}
+                "trust_project_code": args.trust_project_code, "exploration": args.exploration,
+                "explorer_model": args.explorer_model}
     report = {"schema_version": SCHEMA_VERSION, "harness_revision": harness_revision(),
               "kind": "live" if live else "scripted", "execution": settings,
               "configured_token_budget": args.max_total_tokens * len(cases) * args.repeats, "runs": []}

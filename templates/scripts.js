@@ -63,6 +63,9 @@ const state = {
   provider: "ollama",
   model: "",
   flex: sessionStorage.getItem(flexPreference) === "1",
+  exploration: false,
+  explorerModel: "",
+  explorerProvider: "",
   project: "",
   voice: "",
   mode: "read",
@@ -322,6 +325,11 @@ function renderProjectMenu() {
     runner.setAttribute("role", "menuitem");
     runner.removeAttribute("aria-checked");
     menu.append(runner);
+    const explorers = createPopoverItem("Read-only explorers", state.exploration ? "Enabled" : "Off", false,
+                                        () => openExplorerSettings());
+    explorers.setAttribute("role", "menuitem");
+    explorers.removeAttribute("aria-checked");
+    menu.append(explorers);
   }
 
   const add = createPopoverItem("Add project", "Register an existing folder", false, () => {
@@ -967,6 +975,36 @@ function renderUsage(data) {
   byId("taskUsage").hidden = false;
 }
 
+const explorerCards = new Map();
+
+function renderExplorer(data) {
+  if (!data.id) return;
+  let entry = explorerCards.get(data.id);
+  if (!entry) {
+    const card = document.createElement("details");
+    card.className = "tool-card";
+    const title = document.createElement("summary");
+    const text = document.createElement("pre");
+    card.append(title, text);
+    chat.append(card);
+    entry = { title, text };
+    explorerCards.set(data.id, entry);
+  }
+  if (data.status === "running" && entry.text.dataset.finished === "true") return;
+  entry.title.textContent = `Explorer · ${data.model} · ${data.status}`;
+  const usage = data.usage;
+  const tokens = usage?.turns
+    ? `
+Reported tokens: ${quantity(usage.input)} input, ${quantity(usage.output)} output, ${quantity(usage.thoughts)} thinking, ${quantity(usage.cached)} cached.`
+    : "";
+  const time = Number.isFinite(data.latency) ? `
+Time: ${data.latency}s` : "";
+  entry.text.textContent = `${data.question || ""}${time}${tokens}
+
+${data.report || data.error || ""}`;
+  entry.text.dataset.finished = String(data.status !== "running");
+}
+
 function renderToolResult(data) {
   let badge = "";
   let badgeKind = "";
@@ -1020,6 +1058,9 @@ function handleEvent(event, id) {
 
 function applyTaskEvent(kind, data, id) {
   switch (kind) {
+    case "explorer":
+      renderExplorer(data);
+      break;
     case "turn":
       flushAnswerRender();
       answerWrap = null;
@@ -1115,15 +1156,20 @@ async function openTask(id) {
     state.mode = task.mode || "read";
     state.voice = (task.voice && options.voices.includes(task.voice)) ? task.voice : "";
     if (typeof task.use_context === "boolean") state.useContext = task.use_context;
+    state.exploration = task.exploration === true;
+    state.explorerModel = task.explorer_model || "";
+    state.explorerProvider = task.provider;
     syncAllMenusAndLabels();
   }
 
   byId("chatTitle").textContent = task.prompt.split("\n")[0].slice(0, 80) || "Conversation";
   chat.replaceChildren();
   answerWrap = approval = commandOutput = planWidget = null;
+  explorerCards.clear();
   byId("taskUsage").hidden = true;
   answerRaw = "";
   addUserMessage(task.prompt);
+  for (const child of task.explorers || []) renderExplorer({ ...child, ...child.result });
   updateStatus(task.status);
   updateUndoControls(task);
   renderTasks();
@@ -1449,6 +1495,8 @@ async function send() {
         provider: state.provider,
         model: state.model,
         flex: state.provider === "gemini" && state.flex,
+        exploration: Boolean(state.project && state.exploration),
+        explorer_model: state.explorerProvider === state.provider ? state.explorerModel : "",
         project: state.project,
         mode: state.mode,
         voice: state.voice,
@@ -1543,6 +1591,29 @@ byId("commandRulesBtn").addEventListener("click", () => run(async () => {
   renderRules(project, result.rules);
   commandRulesDialog.showModal();
 }));
+
+const explorerDialog = byId("explorerDialog");
+
+function openExplorerSettings() {
+  const modelSelect = byId("explorerModel");
+  const choices = options?.models?.[state.provider] || [];
+  modelSelect.replaceChildren(new Option("Use the lead model", ""));
+  for (const model of choices) modelSelect.add(new Option(model, model));
+  modelSelect.value = state.explorerProvider === state.provider && choices.includes(state.explorerModel)
+    ? state.explorerModel : "";
+  byId("enableExplorers").checked = state.exploration;
+  explorerDialog.showModal();
+}
+
+byId("closeExplorerSettings").addEventListener("click", () => explorerDialog.close());
+byId("explorerForm").addEventListener("submit", event => {
+  event.preventDefault();
+  state.exploration = byId("enableExplorers").checked;
+  state.explorerModel = byId("explorerModel").value;
+  state.explorerProvider = state.provider;
+  syncAllMenusAndLabels();
+  explorerDialog.close();
+});
 
 const runnerDialog = byId("runnerDialog");
 const runnerFields = { cpu: ["runnerCpu", 2], memory: ["runnerMemory", 1024],

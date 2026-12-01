@@ -64,6 +64,12 @@ Open **Project notes** in the project menu to maintain up to 2,000 characters of
 
 Follow-up requests in the same project, conversation and provider can see prior handoffs within the conversation history budget. Handoffs show recorded paths, command exit codes and the current worktree review state. Check the current checkout before relying on earlier changes.
 
+## Delegate project research
+
+Open **Read-only explorers** in the project menu and enable the feature before sending a task. Choose an explorer from the lead model's provider or use the lead model. Explorers share the task checkout and service tier. They can search and read code and Git history. The lead owns edits, commands, verification and the final answer.
+
+Voices reserves part of the task token budget before starting explorations and includes reported explorer usage in the task totals. Each explorer's activity shows its model, tier, report and separate usage. Treat explorer reports as reference material and verify consequential findings.
+
 ## Fetch documentation
 
 For project tasks, approve the displayed HTTPS URL once or allow its origin for the rest of the task. A new redirect origin requires its own approval. The fetch accepts public destinations and supported text, with up to three redirects, 15 seconds of network time and a 2 MiB response cap. Returned content is labeled untrusted. The CLI rejects fetches that require approval.
@@ -133,6 +139,19 @@ Gemini runs require your configured model and credentials. Set `--tier flex` or 
 Eval exit codes are `0` when all tasks pass verification, `1` for any failed or inconclusive case, `2` for invalid arguments or output errors, and `130` for cancellation. Completed case records are saved after each run.
 
 ## Manual Gemini smoke test
+
+To exercise the explorer experiment offline, run both arms with the same budget and fixtures.
+
+```powershell
+python -m evals.run --exploration off --output explorers-off.json
+python -m evals.run --exploration on --output explorers-on.json
+python -m evals.compare explorers-off.json explorers-on.json
+python -m evals.run --case documentation-lookup --output documentation.json
+```
+
+The replay exercises the task engine and reports per-model usage. Use the same live lead settings in both arms to measure model quality. In the on arm, `--explorer-model` can select a model from the same provider. The offline documentation case uses a fixture response in place of the network.
+
+### Run the manual smoke test
 
 Run this from the Voices checkout after setting up Python and configuring a Gemini model in `.env`.
 
