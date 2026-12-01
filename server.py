@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import UUID
 
 from flask import Flask, Response, jsonify, request
+from command_runners import settings as runner_settings
 
 from project_registry import configured_folders, register_project
 from prompts import build_system_prompt
@@ -99,6 +100,23 @@ def create_app(database=None, *, permissions=None):
         if project not in project_options():
             raise ValueError("Select a configured project folder.")
         return jsonify(note=tasks.project_note(project))
+
+    @app.get("/api/command-runner")
+    def get_command_runner():
+        project = request.args.get("project")
+        if project not in project_options():
+            raise ValueError("Select a configured project folder.")
+        return jsonify(tasks.permissions.runner(project))
+
+    @app.put("/api/command-runner")
+    def set_command_runner():
+        data = request.get_json()
+        if not isinstance(data, dict) or not isinstance(data.get("project"), str):
+            raise ValueError("Select a configured project folder.")
+        project = data["project"]
+        if project not in project_options():
+            raise ValueError("Select a configured project folder.")
+        return jsonify(tasks.permissions.set_runner(project, runner_settings(data.get("runner"))))
 
     @app.put("/api/project-note")
     def set_project_note():

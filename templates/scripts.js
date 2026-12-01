@@ -318,6 +318,10 @@ function renderProjectMenu() {
     notes.setAttribute("role", "menuitem");
     notes.removeAttribute("aria-checked");
     menu.append(notes);
+    const runner = createPopoverItem("Command runner", "", false, () => run(openRunner));
+    runner.setAttribute("role", "menuitem");
+    runner.removeAttribute("aria-checked");
+    menu.append(runner);
   }
 
   const add = createPopoverItem("Add project", "Register an existing folder", false, () => {
@@ -871,7 +875,15 @@ function showApproval(action, id) {
   if (call.name === "run_command") {
     const caution = document.createElement("p");
     caution.className = "approval-caution";
-    caution.textContent = "The working directory sets the starting location. This command runs with your account permissions.";
+    const runner = action.runner;
+    caution.textContent = runner?.kind === "docker"
+      ? `Docker · writable task folder at /workspace · network ${runner.network ? "bridge" : "off"} · ${runner.cpu} CPUs · ${runner.memory} MiB · ${runner.pids} processes · ${runner.timeout}s`
+      : "Local · runs with your account permissions and network access.";
+    if (runner?.kind === "docker") {
+      const image = document.createElement("code");
+      image.textContent = runner.image;
+      caution.append(document.createElement("br"), image);
+    }
     card.append(caution);
     if (Array.isArray(action.risk) && action.risk.length) {
       const risks = document.createElement("div");
@@ -1531,6 +1543,57 @@ byId("commandRulesBtn").addEventListener("click", () => run(async () => {
   renderRules(project, result.rules);
   commandRulesDialog.showModal();
 }));
+
+const runnerDialog = byId("runnerDialog");
+const runnerFields = { cpu: ["runnerCpu", 2], memory: ["runnerMemory", 1024],
+                       pids: ["runnerPids", 128], timeout: ["runnerTimeout", 120] };
+
+function syncRunnerFields() {
+  const local = byId("runnerKind").value === "local";
+  byId("dockerOptions").hidden = local;
+  byId("dockerOptions").disabled = local;
+}
+
+async function openRunner() {
+  const project = state.project;
+  const result = await api(`/api/command-runner?${new URLSearchParams({ project })}`);
+  if (state.project !== project || runnerDialog.open) return;
+  runnerDialog.dataset.project = project;
+  byId("runnerProject").textContent = projectName(project);
+  byId("runnerKind").value = result.kind;
+  byId("runnerImage").value = result.image ?? "";
+  byId("runnerNetwork").checked = result.network === true;
+  for (const [name, [id, defaultValue]] of Object.entries(runnerFields)) {
+    byId(id).value = result[name] ?? defaultValue;
+  }
+  byId("runnerError").textContent = "";
+  syncRunnerFields();
+  runnerDialog.showModal();
+}
+
+byId("runnerKind").addEventListener("change", syncRunnerFields);
+byId("closeRunner").addEventListener("click", () => runnerDialog.close());
+byId("runnerForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = byId("saveRunner");
+  const errorBox = byId("runnerError");
+  const runner = { kind: byId("runnerKind").value };
+  if (runner.kind === "docker") {
+    runner.image = byId("runnerImage").value.trim();
+    runner.network = byId("runnerNetwork").checked;
+    for (const [name, [id]] of Object.entries(runnerFields)) runner[name] = byId(id).valueAsNumber;
+  }
+  button.disabled = true;
+  errorBox.textContent = "";
+  try {
+    await api("/api/command-runner", { project: runnerDialog.dataset.project, runner }, "PUT");
+    runnerDialog.close();
+  } catch (error) {
+    errorBox.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 const projectNoteDialog = byId("projectNoteDialog");
 

@@ -389,6 +389,10 @@ def run_command(root, command, emit, checkpoint, limit):
         return {"stdout": text[:limit], "stderr": "", "exit_code": 0, "truncated": len(text) > limit}
     env = scrub_environment()
     process, job = start_command(root, command, env)
+    return stream_command(process, emit, checkpoint, limit, job=job)
+
+
+def stream_command(process, emit, checkpoint, limit, *, job=None, is_group=True):
     pending = queue.Queue(maxsize=32)
     stopping = threading.Event()
 
@@ -434,11 +438,13 @@ def run_command(root, command, emit, checkpoint, limit):
         if job is not None:
             job.Close()
             job = None
-        else:
+        elif is_group:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        elif process.poll() is None:
+            process.kill()
         process.wait(timeout=10)
         raise
     finally:

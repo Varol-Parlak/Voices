@@ -81,22 +81,38 @@ def matches(rule, argv):
     return bool(prefix) and rule.get("type") == "prefix" and argv[:len(prefix)] == prefix
 
 
-def evaluate(name, command="", rules=None, grants=(), windows=None):
+def segments(command, windows):
+    # Both cmd.exe and /bin/sh support these two conditionals. Treat anything
+    # ambiguous, including an operator within a quoted argument, as opaque.
+    parts = re.split(r" *(&&|\|\|) *", command)
+    parsed = [(part, tokenize(part, windows)) for part in parts[::2]]
+    return parsed if len(parsed) <= 8 and all(argv for _, argv in parsed) else None
+
+
+def evaluate(name, command="", rules=None, grants=(), windows=None, runner=None):
     if name == "delete_file":
         return "ask", ""
     if name != "run_command":
         return "allow", ""
-    windows = os.name == "nt" if windows is None else windows
-    argv = tokenize(command, windows)
-    if argv is None:
+    docker = bool(runner and runner["kind"] == "docker")
+    windows = (os.name == "nt" and not docker) if windows is None else windows
+    parsed = segments(command, windows)
+    if parsed is None:
         return "ask", ""
     rules = rules or {}
-    for kind, source, candidates in (("deny", "project", rules.get("deny", [])),
-                                     ("allow", "project", rules.get("allow", [])),
-                                     ("allow", "task", grants)):
+    for rule in rules.get("deny", []):
+        if any(matches(rule, argv) for _, argv in parsed):
+            return "deny", f"rule: {label(rule)} (project)"
+    scope = runner if runner and (docker or runner.get("revision")) else None
+    compound = len(parsed) > 1
+    for source, candidates in (("project", rules.get("allow", [])), ("task", grants)):
         for rule in candidates:
-            if matches(rule, argv) and (kind == "deny" or not inline_invocation(argv)):
-                return kind, f"rule: {label(rule)} ({source})"
+            if rule.get("runner") != scope:
+                continue
+            if rule.get("type") == "exact" and docker and rule.get("command") == command:
+                return "allow", f"rule: {label(rule)} ({source})"
+            if not docker and not compound and matches(rule, parsed[0][1]) and not inline_invocation(parsed[0][1]):
+                return "allow", f"rule: {label(rule)} ({source})"
     # Use only an exact shell built-in that prints the working directory. Git
     # operations have dedicated structured tools with protected-path filtering.
     if working_directory_command(command, windows):
@@ -117,9 +133,9 @@ def invocation_grant(prefix):
     return {"type": "prefix", "argv": argv}
 
 
-def headless_command(command):
-    argv = tokenize(command)
-    if not argv or suggest_rule(command) is None:
+def headless_command(command, windows=None):
+    argv = tokenize(command, windows)
+    if not argv or suggest_rule(command, windows) is None:
         return False
     name, *args = (token.casefold() for token in argv)
     if name in {"unlink", "shred", "remove-item", "ri", "clear-content", "format", "robocopy", "rsync",
@@ -131,7 +147,23 @@ def headless_command(command):
 
 
 def label(rule):
+    if rule["type"] == "exact":
+        return rule["command"]
     return " ".join(shlex.quote(value) for value in rule["argv"])
+
+
+def runner_rule(command, runner):
+    if runner["kind"] == "docker":
+        parsed = segments(command, False)
+        if runner["network"] or not parsed or any(
+            not headless_command(part, windows=False) for part, _ in parsed
+        ):
+            return None
+        return {"type": "exact", "command": command, "runner": runner}
+    rule = suggest_rule(command)
+    if rule and runner.get("revision"):
+        rule["runner"] = runner
+    return rule
 
 
 def risk_flags(command):
@@ -197,8 +229,10 @@ class Permissions:
     def _rules(data, key):
         value = data["projects"].get(key)
         return {kind: [rule for rule in value.get(kind, []) if isinstance(rule, dict)
-                       and rule.get("type") == "prefix" and isinstance(rule.get("argv"), list)
-                       and rule["argv"] and all(isinstance(token, str) for token in rule["argv"])]
+                       and ((rule.get("type") == "prefix" and isinstance(rule.get("argv"), list)
+                       and rule["argv"] and all(isinstance(token, str) for token in rule["argv"]))
+                       or (kind == "allow" and rule.get("type") == "exact"
+                           and isinstance(rule.get("command"), str) and isinstance(rule.get("runner"), dict)))]
                 if isinstance(value, dict) and isinstance(value.get(kind), list) else []
                 for kind in ("allow", "deny")}
 
@@ -215,8 +249,26 @@ class Permissions:
             rules = self._rules(data, key)
             if rule not in rules["allow"]:
                 rules["allow"].append(rule)
-                data["projects"][key] = rules
+                data["projects"].setdefault(key, {}).update(rules)
                 self._save(data)
+
+    def runner(self, project):
+        with RULE_LOCK:
+            value = self._load(recover=False)["projects"].get(self._key(project), {})
+            return value.get("runner", {"kind": "local"}) if isinstance(value, dict) else {"kind": "local"}
+
+    def set_runner(self, project, config):
+        with RULE_LOCK:
+            data, key = self._load(recover=False), self._key(project)
+            value = data["projects"].setdefault(key, {})
+            old = value.get("runner", {"kind": "local"})
+            revision = old.get("revision", 0)
+            if {k: v for k, v in old.items() if k != "revision"} != config:
+                config = {**config, "revision": revision + 1}
+                value["runner"] = config
+                self._save(data)
+                return config
+            return old
 
     def listing(self, project):
         return [{"id": rule_id(kind, rule), "kind": kind, "label": label(rule)}
@@ -230,7 +282,7 @@ class Permissions:
                 for index, rule in enumerate(entries):
                     if rule_id(kind, rule) == identifier:
                         entries.pop(index)
-                        data["projects"][key] = rules
+                        data["projects"].setdefault(key, {}).update(rules)
                         self._save(data)
                         return
             raise ValueError("This command rule no longer exists.")

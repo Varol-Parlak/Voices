@@ -50,6 +50,14 @@ The sidebar groups saved tasks by conversation. **New chat** starts another conv
 
 For a supported Gemini model, turn on **Flex (50% off)** next to the model picker to use Google's discounted inference tier. The browser tab remembers the toggle, and each new task uses the setting at send time. You can change it between turns in the same conversation. Voices allows up to 15 minutes per Flex attempt and retries HTTP 429 and 503 up to four times on Flex. Time spent on Flex requests and retry waits is excluded from the task's normal execution budget.
 
+## Select a command runner
+
+Open **Command runner** in the project menu. **Local** uses the desktop account. **Docker** needs a running local Docker daemon, a Git edit task with an eligible private worktree, and the full image ID of an installed Linux image with /bin/sh. Use `docker image ls --no-trunc` to find an image ID. Voices uses that exact image and does not pull images. An unavailable Docker runner reports an error so you can retry or change the project configuration.
+
+Docker receives the selected task folder at /workspace as a writable mount. The worktree Git pointer is masked when mounting the checkout root. Voices rejects links, special files and protected files within the mount. The container uses an unprivileged user, a read-only root filesystem, /tmp and the configured CPU, memory, process and time limits. Networking is disabled by default. Only enable bridge networking if you want approved commands to use it.
+
+Local shell commands with conditional operators require approval. In an offline Docker runner, Voices can remember the exact approved command, including eligible && and || chains. Denied segments take precedence. Changed runner settings invalidate the previous approval. The CLI honors the configured runner and defaults to rejecting commands requiring an interactive decision.
+
 ## Project notes and task handoffs
 
 Open **Project notes** in the project menu to maintain up to 2,000 characters of project context. Web tasks receive the note as reference material. The current request and repository instructions take precedence. Approval comes from the normal policy.

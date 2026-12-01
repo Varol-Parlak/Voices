@@ -55,10 +55,11 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
     if not config["goal"]:
         config["use_context"] = False
     grants = [invocation_grant(prefix) for prefix in prefixes]
-    denials = (Permissions(APP_DATA / "memory" / "permissions.json").read_denials(config["project"])
-               if grants and not eval_mode else [])
+    permissions = Permissions(APP_DATA / "memory" / "permissions.json")
+    denials = permissions.read_denials(config["project"]) if not eval_mode else []
+    invocation_runner = permissions.runner(config["project"]) if not eval_mode else {"kind": "local"}
     config.update(headless=True, grants=grants, denials=denials, max_total_tokens=max_total_tokens,
-                  seed=seed, exact_command=exact_command)
+                  seed=seed, exact_command=exact_command, invocation_runner=invocation_runner)
     start = time.monotonic()
     task, conversation = str(uuid4()), str(uuid4())
     events = []

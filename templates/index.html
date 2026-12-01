@@ -244,6 +244,29 @@
   <p id="commandRulesError" role="alert"></p>
 </dialog>
 
+<dialog class="command-rules-dialog" id="runnerDialog" aria-labelledby="runnerTitle">
+  <form id="runnerForm">
+    <div class="command-rules-header">
+      <h2 id="runnerTitle">Command runner</h2>
+      <button class="action-pill-btn" type="button" id="closeRunner">Close</button>
+    </div>
+    <p id="runnerProject"></p>
+    <label for="runnerKind">Runner</label>
+    <select id="runnerKind"><option value="local">Local</option><option value="docker">Docker</option></select>
+    <fieldset id="dockerOptions" hidden disabled>
+      <legend>Docker settings</legend>
+      <label>Local Linux image ID <input id="runnerImage" placeholder="sha256:…" required></label>
+      <label><input id="runnerNetwork" type="checkbox"> Enable bridge network</label>
+      <label>CPUs <input id="runnerCpu" type="number" min="1" max="8" required></label>
+      <label>Memory (MiB) <input id="runnerMemory" type="number" min="128" max="8192" required></label>
+      <label>Process limit <input id="runnerPids" type="number" min="16" max="512" required></label>
+      <label>Timeout (seconds) <input id="runnerTimeout" type="number" min="1" max="900" required></label>
+    </fieldset>
+    <p id="runnerError" role="alert"></p>
+    <button class="action-pill-btn" type="submit" id="saveRunner">Save runner</button>
+  </form>
+</dialog>
+
 <dialog class="command-rules-dialog" id="projectNoteDialog" aria-labelledby="projectNoteTitle">
   <form id="projectNoteForm">
     <div class="command-rules-header">

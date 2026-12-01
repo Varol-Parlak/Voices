@@ -9,7 +9,8 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from command_policy import Permissions, evaluate, headless_command, label, risk_flags, suggest_rule
+from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule
+from command_runners import CommandRunners, settings as runner_settings
 from handoffs import NOTES_LIMIT, capture, describe
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, user_message
@@ -61,10 +62,15 @@ class Tasks:
                 CREATE TABLE IF NOT EXISTS project_notes (
                     project TEXT PRIMARY KEY, note TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS command_containers (
+                    name TEXT PRIMARY KEY
+                );
             """)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
                 self._status(db, row["id"], "interrupted")
         self.worktrees = Worktrees(worktree_home or self.database.parent / "worktrees", self.transaction)
+        self.runners = CommandRunners(self.database, self.transaction)
+        self.runners.reconcile()
         self.worktrees.reconcile()
 
     @contextmanager
@@ -286,7 +292,7 @@ class Tasks:
                     grants.append(host_origin)
             if remember in ("task", "project"):
                 args = call.get("args", call.get("arguments", {}))
-                rule = suggest_rule(args["command"])
+                rule = runner_rule(args["command"], pending.get("runner", {"kind": "local"}))
                 if rule is None:
                     raise ValueError("This command cannot be remembered. Use Approve once.")
                 if remember == "task":
@@ -417,7 +423,7 @@ class Tasks:
                             emit("notice", {"message": "The origin has uncommitted changes. The task starts from its recorded HEAD."})
                         if data.get("use_context"):
                             emit("notice", {"message": "Indexed excerpts were skipped because this task uses a private Git checkout."})
-                    status = self._run(task, data, emit, check_cancelled, execution=execution)
+                    status = self._run(task, data, emit, check_cancelled, execution=execution, checkout=checkout)
                     if status == "completed":
                         data["final_ready"] = True
                         self._persist(task, data)
@@ -456,22 +462,39 @@ class Tasks:
     def _apply_policy(self, data, root, name, args, action):
         command = args.get("command", "")
         rules = self.permissions.rules(root) if name == "run_command" else {}
+        runner = action.get("runner")
         grants = data.get("grants", [])
         if data.get("headless"):
             rules = {"deny": data.get("denials", [])}
             exact = data.get("exact_command")
             if not headless_command(command) or (exact is not None and command != exact):
                 grants = []
-        decision, reason = evaluate(name, command, rules, grants)
+            if runner and runner["kind"] == "local" and runner.get("revision"):
+                grants = [{**rule, "runner": runner} for rule in grants]
+        decision, reason = evaluate(name, command, rules, grants, runner=runner)
         if decision == "allow":
             action.update(decision=True, auto={"reason": reason})
         elif decision == "deny":
             action.update(decision=False, denied=f"Command denied by {reason}.")
         elif name == "run_command":
             action["risk"] = risk_flags(command)
-            rule = suggest_rule(command)
+            rule = runner_rule(command, runner)
             if rule:
-                action["suggested_rule"] = {"label": label(rule), "argv": rule["argv"]}
+                action["suggested_rule"] = {"label": label(rule), **({"argv": rule["argv"]} if "argv" in rule else {})}
+
+    def _command_runner(self, data):
+        saved = data.get("invocation_runner") if data.get("headless") else self.permissions.runner(data["project"])
+        saved = saved if saved is not None else {"kind": "local"}
+        return {**runner_settings(saved), **({"revision": saved["revision"]} if saved.get("revision") else {})}
+
+    def _prepare_command(self, data, action):
+        runner = self._command_runner(data)
+        if runner != action.get("runner", {"kind": "local"}) and not action.get("started"):
+            if "decision" in action or "runner" in action:
+                action["id"] = uuid.uuid4().hex
+            for key in ("decision", "auto", "risk", "suggested_rule", "denied"):
+                action.pop(key, None)
+        action["runner"] = runner
 
     def _wait_for_action(self, task, data, action, remaining, elapsed):
         with self.transaction() as db:
@@ -515,7 +538,7 @@ class Tasks:
                 action.pop("started", None)
                 action["id"] = uuid.uuid4().hex
 
-    def _run(self, task, data, emit, check_cancelled, *, execution=None):
+    def _run(self, task, data, emit, check_cancelled, *, execution=None, checkout=None):
         provider, model = data["provider"], data["model"]
         input_limit, output_limit, _ = model_limits(provider, model)
         limits = Limits.load(provider, input_limit, output_limit)
@@ -607,31 +630,36 @@ class Tasks:
                         if root is None:
                             raise ValueError("Tools require a selected project.")
                         args = validate(root, mode, name, args)
+                        if name == "run_command":
+                            self._prepare_command(data, action)
                         if name == "web_fetch":
                             result = self._fetch_documentation(task, data, action, args, checkpoint, limits.tool_chars)
                             if result is None:
                                 self._wait_for_action(task, data, action, end - time.monotonic(), elapsed())
                                 return None
-                        elif name in APPROVED and "decision" not in action:
-                            self._apply_policy(data, data["project"], name, args, action)
-                            if "decision" not in action:
-                                self._wait_for_action(task, data, action, end - time.monotonic(), elapsed())
-                                return None
-                        if name == "web_fetch":
-                            pass  # Documentation advances through its own origin approval boundaries.
-                        elif action.get("decision") is False:
-                            result = {"error": action.get("denied") or "The user rejected this action."}
                         else:
-                            action["started"] = True
-                            self._persist(task, data, "tool_started", action)
-                            if name in FILE_MUTATIONS:
-                                result = self._execute_file(
-                                    data, root, mode, name, args, action.get("decision"), emit, checkpoint, limits.tool_chars,
-                                    None if action["id"] in legacy_actions and args.get("revision") else data["reads"],
-                                )
+                            if name in APPROVED and "decision" not in action:
+                                self._apply_policy(data, data["project"], name, args, action)
+                                if "decision" not in action:
+                                    self._wait_for_action(task, data, action, end - time.monotonic(), elapsed())
+                                    return None
+                            if action.get("decision") is False:
+                                result = {"error": action.get("denied") or "The user rejected this action."}
                             else:
-                                result = execute(root, mode, name, args, action.get("decision"),
-                                                 emit, checkpoint, limits.tool_chars, reads=data["reads"])
+                                action["started"] = True
+                                self._persist(task, data, "tool_started", action)
+                                if name == "run_command":
+                                    result = self.runners.run(root, checkout, action["runner"], action["id"],
+                                                              args["command"], emit, checkpoint, limits.tool_chars)
+                                elif name in FILE_MUTATIONS:
+                                    result = self._execute_file(
+                                        data, root, mode, name, args, action.get("decision"), emit, checkpoint,
+                                        limits.tool_chars,
+                                        None if action["id"] in legacy_actions and args.get("revision") else data["reads"],
+                                    )
+                                else:
+                                    result = execute(root, mode, name, args, action.get("decision"),
+                                                     emit, checkpoint, limits.tool_chars, reads=data["reads"])
                     except (ValueError, OSError) as exc:
                         result = {"error": str(exc)}
                 extra_events = ()
