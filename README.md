@@ -56,6 +56,10 @@ Open **Project notes** in the project menu to maintain up to 2,000 characters of
 
 Follow-up requests in the same project, conversation and provider can see prior handoffs within the conversation history budget. Handoffs show recorded paths, command exit codes and the current worktree review state. Check the current checkout before relying on earlier changes.
 
+## Fetch documentation
+
+For project tasks, approve the displayed HTTPS URL once or allow its origin for the rest of the task. A new redirect origin requires its own approval. The fetch accepts public destinations and supported text, with up to three redirects, 15 seconds of network time and a 2 MiB response cap. Returned content is labeled untrusted. The CLI rejects fetches that require approval.
+
 ## Review Git edits
 
 The task worktree starts at the selected repository's committed HEAD. Uncommitted origin files, its index, ignored dependencies and origin index excerpts stay out of the task checkout. If the selected project is a subdirectory, structured tools remain scoped to that folder. Install any missing dependencies in the task checkout through the normal approval flow. **Continue** reuses the worktree after a stop or interruption.

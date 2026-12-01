@@ -864,7 +864,8 @@ function showApproval(action, id) {
 
   const pre = document.createElement("pre");
   const args = call.args || call.arguments || {};
-  pre.textContent = call.name === "run_command" ? args.command : JSON.stringify(args, null, 2);
+  pre.textContent = call.name === "run_command" ? args.command
+    : call.name === "web_fetch" ? action.fetch_url : JSON.stringify(args, null, 2);
   card.append(header, pre);
 
   if (call.name === "run_command") {
@@ -891,6 +892,7 @@ function showApproval(action, id) {
   if (call.name === "run_command" && typeof suggestion === "string" && suggestion) {
     choices.push(["Allow for this task", true, "task"], [`Always allow ${suggestion}`, true, "project"]);
   }
+  if (call.name === "web_fetch") choices.push(["Allow this origin for this task", true, "origin"]);
   choices.push(["Reject", false, null]);
   for (const [label, approved, remember] of choices) {
     const button = document.createElement("button");

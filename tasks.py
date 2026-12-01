@@ -17,6 +17,7 @@ from project_paths import owned_worktree
 from task_request import render_system
 from task_runtime import charged, check_repetition, check_token_limit, model_output
 from task_tools import APP_DATA, APPROVED, SPECS, execute, restore_file, schemas, undo_path, validate
+from web_fetch import MAX_REDIRECTS, TIMEOUT as FETCH_TIMEOUT, destination, fetch_hop, origin
 from worktrees import Worktrees
 
 TERMINAL = {"cancelled", "interrupted", "completed", "failed"}
@@ -36,11 +37,12 @@ class Cancelled(Exception):
 
 
 class Tasks:
-    def __init__(self, database, permissions=None, *, model_request=None, worktree_home=None):
+    def __init__(self, database, permissions=None, *, model_request=None, worktree_home=None, documentation_fetch=None):
         self.database = Path(database)
         self.permissions = Permissions(permissions or APP_DATA / "memory" / "permissions.json")
         self.file_lock = threading.Lock()
         self.model_request = model_request
+        self.documentation_fetch = documentation_fetch or fetch_hop
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with self.transaction() as db:
             db.executescript("""
@@ -274,9 +276,14 @@ class Tasks:
                 raise ValueError("This approval is no longer pending.")
             pending = data["pending"][0]
             call = pending["call"]
-            if remember is not None and (not approved or call["name"] != "run_command"
-                                         or remember not in ("once", "task", "project")):
-                raise ValueError("Remember requires approval of a command and must be once, task, or project.")
+            allowed = {"run_command": {"once", "task", "project"}, "web_fetch": {"once", "origin"}}
+            if remember is not None and (not approved or remember not in allowed.get(call["name"], ())):
+                raise ValueError("This approval cannot be remembered with the requested scope.")
+            if remember == "origin":
+                grants = data.setdefault("fetch_origins", [])
+                host_origin = origin(pending["fetch_url"])
+                if host_origin not in grants:
+                    grants.append(host_origin)
             if remember in ("task", "project"):
                 args = call.get("args", call.get("arguments", {}))
                 rule = suggest_rule(args["command"])
@@ -466,6 +473,48 @@ class Tasks:
             if rule:
                 action["suggested_rule"] = {"label": label(rule), "argv": rule["argv"]}
 
+    def _wait_for_action(self, task, data, action, remaining, elapsed):
+        with self.transaction() as db:
+            if self._row(db, task)["status"] == "cancelling":
+                raise Cancelled()
+            data["remaining_seconds"] = max(0, remaining)
+            data["elapsed"] = elapsed
+            self._save(db, task, data)
+            self._status(db, task, "waiting")
+            self._event(db, task, "approval", action)
+
+    def _fetch_documentation(self, task, data, action, args, checkpoint, limit):
+        url = action.get("fetch_url") or destination(args["url"])[0]
+        started = time.monotonic()
+        prior_seconds = action.get("fetch_seconds", 0)
+        deadline = started + FETCH_TIMEOUT - prior_seconds
+        while True:
+            url_origin = origin(url)
+            if "decision" not in action:
+                if url_origin in data.get("fetch_origins", []):
+                    action.update(decision=True, auto={"reason": "approved origin for this task"})
+                else:
+                    action["fetch_url"] = url
+                    action["fetch_seconds"] = prior_seconds + time.monotonic() - started
+                    return None
+            if not action["decision"]:
+                return {"error": "The user rejected this documentation destination."}
+            action.update(started=True, fetch_url=url)
+            self._persist(task, data, "tool_started", action)
+            result = self.documentation_fetch(url, deadline, checkpoint, output_limit=max(1, limit - 700))
+            if "redirect" not in result:
+                return result
+            hops = action.get("fetch_hops", 0) + 1
+            if hops > MAX_REDIRECTS:
+                raise ValueError("The documentation fetch exceeded three redirects.")
+            url = result["redirect"]
+            action.update(fetch_hops=hops, fetch_url=url)
+            if origin(url) != url_origin:
+                action.pop("decision", None)
+                action.pop("auto", None)
+                action.pop("started", None)
+                action["id"] = uuid.uuid4().hex
+
     def _run(self, task, data, emit, check_cancelled, *, execution=None):
         provider, model = data["provider"], data["model"]
         input_limit, output_limit, _ = model_limits(provider, model)
@@ -558,19 +607,19 @@ class Tasks:
                         if root is None:
                             raise ValueError("Tools require a selected project.")
                         args = validate(root, mode, name, args)
-                        if name in APPROVED and "decision" not in action:
+                        if name == "web_fetch":
+                            result = self._fetch_documentation(task, data, action, args, checkpoint, limits.tool_chars)
+                            if result is None:
+                                self._wait_for_action(task, data, action, end - time.monotonic(), elapsed())
+                                return None
+                        elif name in APPROVED and "decision" not in action:
                             self._apply_policy(data, data["project"], name, args, action)
                             if "decision" not in action:
-                                with self.transaction() as db:
-                                    if self._row(db, task)["status"] == "cancelling":
-                                        raise Cancelled()
-                                    data["remaining_seconds"] = max(0, end - time.monotonic())
-                                    data["elapsed"] = elapsed()
-                                    self._save(db, task, data)
-                                    self._status(db, task, "waiting")
-                                    self._event(db, task, "approval", action)
+                                self._wait_for_action(task, data, action, end - time.monotonic(), elapsed())
                                 return None
-                        if action.get("decision") is False:
+                        if name == "web_fetch":
+                            pass  # Documentation advances through its own origin approval boundaries.
+                        elif action.get("decision") is False:
                             result = {"error": action.get("denied") or "The user rejected this action."}
                         else:
                             action["started"] = True

@@ -131,8 +131,8 @@ def create_app(database=None, *, permissions=None):
         data = request.get_json()
         if not isinstance(data, dict) or type(data.get("approved")) is not bool:
             raise ValueError("Specify the pending action ID and approval decision.")
-        if "remember" in data and data["remember"] not in ("once", "task", "project"):
-            raise ValueError("Remember must be once, task, or project.")
+        if "remember" in data and data["remember"] not in ("once", "task", "project", "origin"):
+            raise ValueError("Invalid approval scope.")
         tasks.decide(task, data.get("action"), data["approved"], data.get("remember"))
         return jsonify(tasks.get(task))
 
