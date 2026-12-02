@@ -6,6 +6,7 @@ memory/
 context_stash.txt      
 to-do.txt
 profiles
+knowledge/
 
 __pycache__/
 *.py[cod]
