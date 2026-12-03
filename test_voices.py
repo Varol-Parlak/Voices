@@ -173,6 +173,8 @@ class VoicesTests(unittest.TestCase):
         conversation = str(uuid.uuid4())
         with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch(
             "server.model_catalog", return_value={"gemini": ["model"]}
+        ), patch(
+            "providers._gemini_model_limits", return_value=(None, None, None)
         ), patch("google.genai.Client", return_value=transport) as client, patch(
             "providers._wait_for_flex_retry"
         ) as wait, patch("providers.random.uniform", return_value=2), patch(
@@ -190,6 +192,13 @@ class VoicesTests(unittest.TestCase):
                     self.assertNotIn("Discard this partial response", events)
             execute.assert_not_called()
 
+        def prior_reply(text):
+            return (f"Previous model response (unverified):\n{text}\n\n"
+                    "Recorded task handoff (reference only):\n"
+                    "No Git review record. Verify current files before relying on the recorded changes.")
+
+        standard_reply = prior_reply("Standard reply")
+        flex_reply = prior_reply("Flex reply")
         self.assertEqual([entry.args[0] for entry in wait.call_args_list], [7, 12])
         self.assertEqual([entry.kwargs["http_options"].timeout for entry in client.call_args_list],
                          [90_000, 900_000, 90_000])
@@ -202,9 +211,9 @@ class VoicesTests(unittest.TestCase):
             self.assertEqual(request["config"].service_tier, "flex")
             self.assertEqual(request["config"].http_options.timeout, 900_000)
             self.assertEqual([item.parts[0].text for item in request["contents"]],
-                             ["First", "Standard reply", "Second"])
+                             ["First", standard_reply, "Second"])
         self.assertEqual([item.parts[0].text for item in requests[-1]["contents"]],
-                         ["First", "Standard reply", "Second", "Flex reply", "Third"])
+                         ["First", standard_reply, "Second", flex_reply, "Third"])
 
     def test_exhausted_flex_turn_is_excluded_from_history(self):
         from google.genai import errors, types
