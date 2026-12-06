@@ -1,3 +1,4 @@
+import json
 import tempfile
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 from providers import ModelTurn, request_turn, tool_messages, user_message
 from server import create_app
+from web_test_support import web_client
 from task_tools import digest
 from tasks import Tasks
 
@@ -20,7 +22,7 @@ class VoicesTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.file = self.root / "sample.txt"
         self.file.write_bytes(b"before\r\n")
-        self.client = create_app(self.root / "tasks.sqlite3").test_client()
+        self.client = web_client(create_app(self.root / "tasks.sqlite3"))
 
     def start(self, mode="edit", conversation=None, provider="ollama", task=None, *,
               prompt="Change sample.txt", flex=None):
@@ -61,6 +63,64 @@ class VoicesTests(unittest.TestCase):
             self.assertEqual(self.wait_for(url, "completed")["changed"], ["sample.txt"])
         self.assertEqual(self.file.read_bytes(), b"after\r\n")
         self.assertIn("+after", self.client.get(url + "/events").get_data(as_text=True))
+
+    def test_verification_uses_approval_and_returns_failure_before_completion(self):
+        settings = self.root / ".voices"
+        settings.mkdir()
+        command = "python -m unittest"
+        (settings / "verify.txt").write_text(command, encoding="utf-8")
+        edits = [{"name": "edit_file", "args": {"path": "sample.txt", "old_text": before, "new_text": after}}
+                 for before, after in (("before", "first"), ("first", "fixed"))]
+        responses = iter([self.turn([self.read_sample(), edits[0]]), self.turn(),
+                          self.turn([edits[1]]), self.turn(), self.turn()])
+        messages_seen = []
+
+        def model(_provider, _model, _system, messages, *_args, **_kwargs):
+            messages_seen.append(list(messages))
+            return next(responses)
+
+        outcomes = [{"exit_code": 1, "stderr": "expected fixed"}, {"exit_code": 0, "stdout": "ok"}]
+        with patch("tasks.request_turn", side_effect=model), patch("command_runners.CommandRunners.run",
+                                                                 side_effect=outcomes) as run:
+            url = self.start()
+            first = self.wait_for(url, "waiting")["approval"]
+            self.assertTrue(first["verification"])
+            run.assert_not_called()
+            response = self.client.post(url + "/decision", json={
+                "approved": True, "action": first["id"], "remember": "task",
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.wait_for(url, "completed")["changed"], ["sample.txt"])
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args.args[4], command)
+        self.assertIn("expected fixed", json.dumps(messages_seen[2]))
+        self.assertEqual(self.file.read_bytes(), b"fixed\r\n")
+
+    def test_declined_verification_interrupts_instead_of_completing(self):
+        settings = self.root / ".voices"
+        settings.mkdir()
+        (settings / "verify.txt").write_text("python -m unittest", encoding="utf-8")
+        edit = {"name": "edit_file", "args": {"path": "sample.txt", "old_text": "before", "new_text": "after"}}
+        with patch("tasks.request_turn", side_effect=[self.turn([self.read_sample(), edit]), self.turn(), self.turn()]):
+            url = self.start()
+            action = self.wait_for(url, "waiting")["approval"]
+            self.client.post(url + "/decision", json={"approved": False, "action": action["id"]})
+            self.wait_for(url, "interrupted")
+        self.assertIn("project check did not pass", self.client.get(url + "/events").get_data(as_text=True))
+
+    def test_repaired_command_arguments_are_visible_to_approval(self):
+        bad = {"name": "run_command", "arguments": '{"command": }'}
+        fixed = {"name": "run_command", "arguments": '{"command": "echo example"}'}
+        with patch("tasks.request_turn", side_effect=[self.turn([bad]), self.turn([fixed]), self.turn()]):
+            url = self.start()
+            approval = self.wait_for(url, "waiting")["approval"]
+            self.assertEqual(approval["call"]["args"], {"command": "echo example"})
+            reply = self.client.post(url + "/decision", json={
+                "approved": True, "action": approval["id"], "remember": "task",
+            })
+            self.assertEqual(reply.status_code, 200)
+            self.wait_for(url, "completed")
+        self.assertIn("Malformed JSON", self.client.get(url + "/events").get_data(as_text=True))
 
     def test_pending_command_reject_and_resume(self):
         call = {"name": "run_command", "arguments": {"command": "echo example"}}
@@ -173,6 +233,8 @@ class VoicesTests(unittest.TestCase):
         conversation = str(uuid.uuid4())
         with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch(
             "server.model_catalog", return_value={"gemini": ["model"]}
+        ), patch(
+            "providers._gemini_model_limits", return_value=(None, None, None)
         ), patch("google.genai.Client", return_value=transport) as client, patch(
             "providers._wait_for_flex_retry"
         ) as wait, patch("providers.random.uniform", return_value=2), patch(
@@ -190,6 +252,13 @@ class VoicesTests(unittest.TestCase):
                     self.assertNotIn("Discard this partial response", events)
             execute.assert_not_called()
 
+        def prior_reply(text):
+            return (f"Previous model response (unverified):\n{text}\n\n"
+                    "Recorded task handoff (reference only):\n"
+                    "No Git review record. Verify current files before relying on the recorded changes.")
+
+        standard_reply = prior_reply("Standard reply")
+        flex_reply = prior_reply("Flex reply")
         self.assertEqual([entry.args[0] for entry in wait.call_args_list], [7, 12])
         self.assertEqual([entry.kwargs["http_options"].timeout for entry in client.call_args_list],
                          [90_000, 900_000, 90_000])
@@ -202,9 +271,9 @@ class VoicesTests(unittest.TestCase):
             self.assertEqual(request["config"].service_tier, "flex")
             self.assertEqual(request["config"].http_options.timeout, 900_000)
             self.assertEqual([item.parts[0].text for item in request["contents"]],
-                             ["First", "Standard reply", "Second"])
+                             ["First", standard_reply, "Second"])
         self.assertEqual([item.parts[0].text for item in requests[-1]["contents"]],
-                         ["First", "Standard reply", "Second", "Flex reply", "Third"])
+                         ["First", standard_reply, "Second", flex_reply, "Third"])
 
     def test_exhausted_flex_turn_is_excluded_from_history(self):
         from google.genai import errors, types
@@ -249,7 +318,7 @@ class VoicesTests(unittest.TestCase):
                                 "decision": True, "started": True, "auto": {"reason": "rule: echo example (project)"}}]
             store._save(db, task, data)
             store._status(db, task, "running")
-        restarted = create_app(database).test_client()
+        restarted = web_client(create_app(database))
         self.client = restarted
         url = f"/api/tasks/{task}"
         self.wait_for(url, "interrupted")
@@ -378,7 +447,7 @@ class VoicesTests(unittest.TestCase):
             self.client.post(url + "/decision", json={"approved": True, "action": action})
             self.assertTrue(self.wait_for(url, "completed")["undo_available"])
         self.assertFalse(removed.exists())
-        self.client = create_app(self.root / "tasks.sqlite3").test_client()
+        self.client = web_client(create_app(self.root / "tasks.sqlite3"))
         response = self.client.post(url + "/undo", json={})
         self.assertEqual(set(response.get_json()["restored"]), {"sample.txt", "created.txt", "removed.txt"})
         self.assertEqual(self.file.read_bytes(), b"before\r\n")

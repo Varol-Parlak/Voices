@@ -8,8 +8,9 @@ from unittest.mock import patch
 
 from edit_tools import apply_edit
 from providers import ModelTurn
-from task_tools import digest, execute, restore_file, schemas, undo_path
+from task_tools import digest, execute, restore_file, schemas, undo_path, validate
 from tasks import Tasks
+from verification import verification_command
 
 
 class EditTests(unittest.TestCase):
@@ -24,6 +25,45 @@ class EditTests(unittest.TestCase):
     def call(self, name, approved=False, **args):
         return execute(self.root, "edit", name, args, approved, lambda *_: None, lambda: None,
                        12000, reads=self.reads)
+
+    def test_patch_uses_existing_revision_checks_and_keeps_original_line_endings(self):
+        patch = "diff --git a/sample.txt b/sample.txt\n--- a/sample.txt\n+++ b/sample.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+new\n"
+        with self.assertRaisesRegex(ValueError, "Read the file first"):
+            self.call("apply_patch", path="sample.txt", patch=patch)
+        self.call("read_file", path="sample.txt")
+        with self.assertRaisesRegex(ValueError, "context differs"):
+            self.call("apply_patch", path="sample.txt", patch=patch.replace("-beta", "-stale"))
+        with self.assertRaisesRegex(ValueError, "headers must name"):
+            self.call("apply_patch", path="sample.txt", patch=patch.replace("+++ b/sample.txt", "+++ b/other"))
+        self.assertEqual(self.path.read_bytes(), b"alpha\r\nbeta\r\n")
+        outcome = self.call("apply_patch", path="sample.txt", patch=patch)
+        self.assertIn("+new", outcome["diff"])
+        self.assertEqual(self.path.read_bytes(), b"alpha\r\nnew\r\n")
+        self.assertNotIn("apply_patch", {tool["name"] for tool in schemas("read")})
+
+    def test_diagnostics_and_json_argument_repair(self):
+        broken = self.call("write_file", path="sample.py", content="def bad(\n")
+        self.assertEqual(broken["diagnostics"][0]["line"], 1)
+        fixed = self.call("write_file", path="sample.py", content="def good():\n    return 1\n")
+        self.assertNotIn("diagnostics", fixed)
+        self.assertEqual(validate(self.root, "read", "read_file", '{"path": "sample.py"}')["path"], "sample.py")
+        with self.assertRaisesRegex(ValueError, "Malformed JSON at line 1, column"):
+            validate(self.root, "read", "read_file", '{"path": }')
+        with self.assertRaisesRegex(ValueError, "Missing required argument"):
+            validate(self.root, "read", "read_file", "{}")
+
+    def test_detected_verification_prefers_explicit_project_configuration(self):
+        (self.root / "package.json").write_text(
+            '{"scripts":{"test":"echo no test specified","lint":"example-linter"}}', encoding="utf-8"
+        )
+        self.assertEqual(verification_command(self.root), "npm run lint")
+        settings = self.root / ".voices"
+        settings.mkdir()
+        (settings / "verify.txt").write_text("python -m unittest\n", encoding="utf-8")
+        self.assertEqual(verification_command(self.root), "python -m unittest")
+        (settings / "verify.txt").write_text("one\ntwo\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "single line"):
+            verification_command(self.root)
 
     def test_matching_tiers_and_newlines(self):
         for original, old, new, expected, tier in (

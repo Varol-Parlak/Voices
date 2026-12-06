@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 from context import get_relevant_chunks
 from project_paths import APP_DATA
 from server import create_app
+from web_test_support import web_client
 from task_tools import execute
 
 
@@ -136,16 +137,16 @@ class ProjectTests(unittest.TestCase):
             application = app()
 
             def register(path):
-                return application.test_client().post("/api/projects", json={"path": str(path)})
+                return web_client(application).post("/api/projects", json={"path": str(path)})
 
-            client = application.test_client()
+            client = web_client(application)
             self.assertEqual(client.get("/api/options").json["projects"], {str(legacy): "legacy_keyword"})
             with ThreadPoolExecutor(3) as pool:
                 responses = list(pool.map(register, [first, second, first]))
             self.assertEqual(sorted(response.status_code for response in responses), [200, 201, 201])
             self.assertEqual(responses[0].json, responses[2].json)
             self.assertNotEqual(responses[0].json["goal"], responses[1].json["goal"])
-            self.assertEqual(set(app().test_client().get("/api/options").json["projects"]),
+            self.assertEqual(set(web_client(app()).get("/api/options").json["projects"]),
                              {str(path) for path in (legacy, first, second)})
             self.assertTrue(old.exists())
             goals = json.loads(registry.read_text(encoding="utf-8"))

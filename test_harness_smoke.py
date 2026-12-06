@@ -18,6 +18,7 @@ from werkzeug.serving import make_server
 
 from providers import ModelTurn
 from server import create_app
+from web_test_support import launch_token, web_client
 
 
 @unittest.skipUnless(shutil.which("git"), "Git unavailable")
@@ -44,7 +45,7 @@ class HarnessSmokeTests(unittest.TestCase):
     def connection(self, app):
         # Flask's test client still runs routing, JSON validation, SSE generation, and task workers
         # in restricted environments that deny opening a connection to localhost.
-        client = app.test_client()
+        client = web_client(app)
 
         def in_process(path, data=None):
             response = client.get(path) if data is None else client.post(path, json=data)
@@ -66,11 +67,12 @@ class HarnessSmokeTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         opener = build_opener(ProxyHandler({}))
         base = f"http://127.0.0.1:{server.server_port}"
+        token = launch_token(client.get("/").get_data(as_text=True))
 
         def over_loopback(path, data=None):
             contents = json.dumps(data).encode("utf-8") if data is not None else None
             req = Request(base + path, data=contents,
-                          headers={"Content-Type": "application/json"} if contents else {})
+                          headers={"Content-Type": "application/json", "X-Voices-Token": token} if contents else {})
             with opener.open(req, timeout=10) as response:
                 raw = response.read().decode("utf-8")
                 return json.loads(raw) if response.headers.get_content_type() == "application/json" else raw

@@ -14,10 +14,12 @@ from command_runners import CommandRunners, settings as runner_settings
 from explorers import Explorers, MAX_CHILDREN, settle
 from handoffs import NOTES_LIMIT, capture, describe
 from limits import LimitReached, Limits
-from providers import model_limits, request_turn, tool_messages, user_message
+from providers import model_limits, request_turn, tool_messages, trim_pinned_results, user_message
 from project_paths import owned_worktree
+from verification import verification_command
+from skills import discover, fit_result, load, pinned_start
 from task_request import render_system
-from task_runtime import charged, check_repetition, check_token_limit, model_output
+from task_runtime import charged, check_repetition, check_stall, check_token_limit, model_output
 from task_tools import APP_DATA, APPROVED, SPECS, execute, restore_file, schemas, undo_path, validate
 from web_fetch import MAX_REDIRECTS, TIMEOUT as FETCH_TIMEOUT, destination, fetch_hop, origin
 from worktrees import Worktrees
@@ -343,6 +345,9 @@ class Tasks:
                 raise ValueError(review["message"])
             data.pop("remaining_seconds", None)
             data["run_round_start"] = data.get("round", 0)
+            data.pop("stalled_rounds", None)
+            data.pop("output_retries", None)
+            data.pop("recent_calls", None)
             data["run_token_start"] = charged(data.get("usage", {}))
             self._save(db, task, data)
             self._status(db, task, "queued")
@@ -393,6 +398,17 @@ class Tasks:
             result = execute(root, mode, name, args, decision, emit, checkpoint, output_limit, reads=reads)
             change = result.pop("_undo")
             relative = result["changed"]
+            before, after = change["before_revision"], change["after_revision"]
+            result["modified"] = before != after
+            if result["modified"]:
+                revisions = data.setdefault("file_revisions", {}).setdefault(relative, [])
+                if not revisions or revisions[-1] != before:
+                    revisions[:] = [before]
+                if after in revisions:
+                    result["reverted"] = True
+                    result["warning"] = "This edit returned the file to a previous revision. Inspect the intended diff."
+                revisions.append(after)
+                del revisions[:-8]
             if reads is None:
                 if change["after_revision"] is None:
                     data["reads"].pop(relative, None)
@@ -603,7 +619,11 @@ class Tasks:
             raise ValueError("The selected project folder has moved or is unavailable.")
         flex = provider == "gemini" and data.get("flex", False)
         mode = data["mode"]
-        available = schemas(mode, exploration=data.get("exploration", False)) if root else []
+        if root and mode == "edit" and not data.get("fixture_eval") and "verification_command" not in data:
+            data["verification_command"] = verification_command(root)
+            self._persist(task, data)
+        verification = data.get("verification_command")
+        available = schemas(mode, exploration=data.get("exploration", False), skills=bool(discover(root))) if root else []
         if data.get("exploration") and settle(data, self.explorers.list(task)):
             self._persist(task, data)
         if root and not data.get("headless"):
@@ -673,11 +693,20 @@ class Tasks:
                     try:
                         if root is None:
                             raise ValueError("Tools require a selected project.")
+                        encoded_args = isinstance(args, str)
                         args = validate(root, mode, name, args)
+                        if encoded_args:
+                            call["args"] = args
+                            call.pop("arguments", None)
                         if name == "run_command":
                             self._prepare_command(data, action)
                         if name == "spawn_agent":
                             result = self._explore(task, data, root, action, limits, checkpoint, emit)
+                        elif name == "use_skill":
+                            result = load(root, args["name"], args["file"])
+                            used = data.setdefault("skills_used", [])
+                            if args["name"] not in used:
+                                used.append(args["name"])
                         elif name == "web_fetch":
                             result = self._fetch_documentation(task, data, action, args, checkpoint, limits.tool_chars)
                             if result is None:
@@ -708,12 +737,31 @@ class Tasks:
                                                      emit, checkpoint, limits.tool_chars, reads=data["reads"])
                     except (ValueError, OSError) as exc:
                         result = {"error": str(exc)}
+                command_ran = name == "run_command" and action.get("started")
+                if verification and (command_ran or result.get("modified")):
+                    data["verification_needed"] = True
+                if verification and name == "run_command" and isinstance(args, dict) and args.get("command") == verification:
+                    if result.get("exit_code") == 0 or action.get("verification"):
+                        data["verification_needed"] = False
+                        data["verification_failed"] = result.get("exit_code") != 0
+                if action.get("verification"):
+                    report = json.dumps(result, ensure_ascii=False)[:limits.tool_chars]
+                    data["messages"].append(user_message(provider,
+                        f"Voices verification check: {verification}. "
+                        "Use the result as diagnostic data. Fix any failure before finishing. "
+                        f"Result: {report}"))
+                    data["pending"].pop(0)
+                    self._persist(task, data, "tool_result", {"name": name, "id": action["id"], **result})
+                    emit("notice", {"message": "Project verification failed or was declined."
+                         if data["verification_failed"] else "Project verification passed."})
+                    continue
                 extra_events = ()
                 if name == "update_plan" and result.get("ok"):
+                    result["plan_changed"] = data.get("plan") != args["plan"]
                     data["plan"] = args["plan"]
                     extra_events = (("plan", args),)
                 repeated = check_repetition(data, name, args, result)
-                if result.get("changed") and result["changed"] not in data["changed"]:
+                if result.get("modified") and result["changed"] not in data["changed"]:
                     data["changed"].append(result["changed"])
                 data["finished"].append({"call": call, "result": result})
                 data["pending"].pop(0)
@@ -723,26 +771,46 @@ class Tasks:
                 self._persist(task, data, "tool_result", {"name": name, "id": action["id"], **result},
                               extra_events=extra_events)
                 if repeated:
-                    raise ValueError(f"The model repeated {name} six times with identical results.")
+                    raise LimitReached(f"The model repeated {name} six times without progress.")
                 checkpoint()
             if data["finished"]:
                 finished = data["finished"]
                 results = []
+                loaded_skills = data.get("skill_results", [])
+                added_skill = False
                 for item in finished:
                     result = item["result"]
-                    if len(json.dumps(result, ensure_ascii=False)) > limits.tool_chars:
+                    if item["call"]["name"] == "use_skill" and "skill" in result:
+                        result = fit_result(result, limits.tool_chars)
+                        if result["text"]:
+                            key = result["skill"], result["file"]
+                            loaded_skills = [entry for entry in loaded_skills if (entry["skill"], entry["file"]) != key]
+                            loaded_skills.append(result)
+                            added_skill = True
+                    elif len(json.dumps(result, ensure_ascii=False)) > limits.tool_chars:
                         result = {"truncated": True, "preview": json.dumps(result, ensure_ascii=False)[:limits.tool_chars],
                                   **{key: result[key] for key in ("exit_code", "changed", "start_line", "end_line", "next_start_line",
-                                                        "total_lines", "next_offset", "count") if key in result}}
+                                                        "total_lines", "next_offset", "count", "diagnostics") if key in result}}
                     results.append(result)
                 if data.pop("partial_call_warning", False):
                     results[-1] = {**results[-1], "partial_call": (
-                        "Another tool call was cut off. Retry that call with smaller arguments or edits."
+                        "Another tool call was malformed or cut off. Retry it with a valid JSON object and smaller arguments."
                     )}
                 data["messages"].extend(tool_messages(
                     provider, [item["call"] for item in finished], results,
                 ))
+                if added_skill:
+                    data["messages"] = trim_pinned_results(provider, data["messages"])
+                    data["skill_results"] = loaded_skills[pinned_start(loaded_skills):]
                 data["finished"] = []
+                try:
+                    nudge = check_stall(data, finished)
+                except LimitReached:
+                    self._persist(task, data)
+                    raise
+                if nudge:
+                    data["messages"].append(user_message(provider, nudge))
+                    emit("notice", {"message": nudge})
                 self._persist(task, data)
             if data["round"] - data.get("run_round_start", 0) >= limits.rounds:
                 raise LimitReached("Task tool round limit reached.")
@@ -752,7 +820,18 @@ class Tasks:
             data["messages"].append(turn.message)
             data["round"] += 1
             if not turn.calls:
+                if verification and data.get("verification_needed"):
+                    action = {"id": uuid.uuid4().hex, "directory": str(root), "verification": True,
+                              "call": {"name": "run_command", "args": {"command": verification}}}
+                    data["pending"] = [action]
+                    self._persist(task, data, "tool_requests", {"actions": [action]})
+                    continue
                 data["answer"] = answer
+                if data.get("verification_failed"):
+                    self._persist(task, data, "error", {
+                        "message": "The project check did not pass. Continue to address the verification result."
+                    })
+                    return "interrupted"
                 data["final_ready"] = True
                 check_token_limit(data, limits)
                 data.pop("final_ready", None)

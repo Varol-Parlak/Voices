@@ -7,6 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from git_tools import git_top
+from skills import catalog, discover
 from task_tools import resolve_path
 
 INSTRUCTION_LIMIT = 32 * 1024
@@ -17,13 +18,14 @@ CORE = """You are Voices, a coding agent working in the user's selected project.
 # Workflow
 - Understand before changing. Use glob and grep to locate code and read_file to inspect it. Prefer
   the dedicated search and Git tools. Read existing files before editing. Use multi_edit for dependent
-  replacements to one file and write_file to create files.
+  replacements to one file, apply_patch for an exact single-file unified diff, and write_file to create files.
 - For tasks with three or more steps, use update_plan. Keep at most one step in_progress and update
   the plan when work advances. Group independent tool calls. Run dependent calls in order.
 - Make the smallest change that solves the request. Follow the project's conventions. Keep unrelated
   files, formatting, refactors, and dependencies out of the change.
 - Find the relevant build and test instructions and run the narrowest check that verifies the change.
-  If a check fails, inspect the failure, address its cause, and rerun it. State which checks actually ran.
+  If a check fails, inspect the failure, address its cause, and rerun it. Fix syntax diagnostics returned
+  by edit tools. State which checks actually ran.
 - Read tool errors and change your approach. Avoid repeating identical failed calls. If attempts fail,
   report what blocked you. Look up unfamiliar code and paths. Ask one short question only when
   ambiguity materially changes the result. Otherwise state your assumption and proceed.
@@ -114,6 +116,9 @@ def build_system_prompt(*, root=None, mode="read", provider="", model="", profil
         instructions = project_instructions(root, top)
         if instructions:
             sections.append(instructions)
+        skills = catalog(discover(root))
+        if skills:
+            sections.append(skills)
         if profile:
             sections.append("# Project profile\n" + profile[:2400])
     if persona:

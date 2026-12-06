@@ -5,6 +5,7 @@ from bisect import bisect_left
 from difflib import SequenceMatcher
 
 NEWLINES = re.compile(r"\r\n|\r|\n")
+HUNK = re.compile(r"@@ -(\d{1,8})(?:,(\d{1,8}))? \+(\d{1,8})(?:,(\d{1,8}))? @@(?: .*)?")
 
 
 def normalize_newlines(text):
@@ -91,6 +92,73 @@ def closest_match(text, old):
         max(0, best - 1), min(len(lines), best + min(len(target) + 3, 14))))
 
 
+def apply_unified_diff(original, patch, relative):
+    """Apply a single-file unified diff with exact context and original line endings."""
+    entries = normalize_newlines(patch).removesuffix("\n").split("\n")
+    if entries[0] == f"diff --git a/{relative} b/{relative}":
+        entries = entries[1:]
+        if entries and entries[0].startswith("index "):
+            entries = entries[1:]
+        if not entries or not entries[0].startswith("--- "):
+            raise ValueError("Expected file headers after the Git diff header.")
+    if entries[0].startswith("--- "):
+        if (len(entries) < 3 or entries[0] not in (f"--- a/{relative}", f"--- {relative}")
+                or entries[1] not in (f"+++ b/{relative}", f"+++ {relative}")):
+            raise ValueError("Patch headers must name the selected file. Use write_file to create files.")
+        entries = entries[2:]
+
+    parts = re.split(r"(\r\n|\r|\n)", original)
+    source = [text + ending for text, ending in zip(parts[::2], parts[1::2])]
+    if parts[-1]:
+        source.append(parts[-1])
+    newline = max(dict.fromkeys(parts[1::2]), key=parts[1::2].count, default="\n")
+    updated = []
+    index = cursor = 0
+    while index < len(entries):
+        header = HUNK.fullmatch(entries[index])
+        if not header:
+            raise ValueError("Expected a unified-diff hunk header for the selected file.")
+        old_at, old_count, new_at, new_count = (int(value) if value is not None else 1
+                                               for value in header.groups())
+        start = old_at - bool(old_count)
+        if not cursor <= start <= len(source) or (not old_count and not new_count):
+            raise ValueError("Patch has an invalid or overlapping hunk. Read the file again.")
+        updated.extend(source[cursor:start])
+        if new_at - bool(new_count) != len(updated):
+            raise ValueError("Patch has an inconsistent new-file line number.")
+        cursor = start
+        index += 1
+        removed = added = 0
+        while index < len(entries) and not entries[index].startswith("@@"):
+            line = entries[index]
+            marker = line[:1]
+            if marker not in (" ", "+", "-"):
+                raise ValueError("Each hunk line must start with a space, plus, or minus.")
+            index += 1
+            no_newline = index < len(entries) and entries[index] == r"\ No newline at end of file"
+            if no_newline:
+                index += 1
+            expected = line[1:] + ("" if no_newline else "\n")
+            if marker == "+":
+                updated.append(line[1:] + ("" if no_newline else newline))
+                added += 1
+                continue
+            if cursor >= len(source) or normalize_newlines(source[cursor]) != expected:
+                sample = "".join(source[max(0, cursor - 1):cursor + 2])[:480]
+                raise ValueError(f"Patch context differs at line {cursor + 1}. Current text:\n{sample}")
+            if marker == " ":
+                updated.append(source[cursor])
+                added += 1
+            cursor += 1
+            removed += 1
+        if (removed, added) != (old_count, new_count):
+            raise ValueError("Hunk line counts do not match its header.")
+    updated.extend(source[cursor:])
+    if any(not line.endswith(("\n", "\r")) for line in updated[:-1]):
+        raise ValueError("Only the last line can omit its newline.")
+    return "".join(updated)
+
+
 def apply_edit(original, old_text, new_text, replace_all=False):
     old, new = normalize_newlines(old_text), normalize_newlines(new_text)
     text = normalize_newlines(original)
@@ -109,7 +177,8 @@ def apply_edit(original, old_text, new_text, replace_all=False):
         positions = line_matches(text, old, lambda line: line.strip(" \t"))
     if not positions:
         closest = closest_match(text, old)
-        raise ValueError("old_text did not match. Closest match:\n" + closest if closest else "old_text did not match.")
+        raise ValueError("old_text did not match. Copy the exact text without line numbers. Closest match:\n"
+                         + closest if closest else "old_text did not match. Read the file again before retrying.")
     if len(positions) > 1 and not replace_all:
         lines = ", ".join(str(text.count("\n", 0, start) + 1) for start, _ in positions[:15])
         suffix = ", …" if len(positions) > 15 else ""

@@ -50,9 +50,9 @@ def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
 def fit_context(data, limits, tools, invoke, emit, persist, elapsed):
     messages, size = selected_request(data, limits, tools)
     if size.exceeds(0.60) and len(data["messages"]) > 1:
-        previous = data.get("cleared_upto", 0)
+        previous = data["messages"]
         clear_old(data, limits, tools, 6)
-        if data.get("cleared_upto", 0) != previous:
+        if data["messages"] is not previous:
             persist()
         messages, size = selected_request(data, limits, tools)
     if size.exceeds(0.80) and len(data["messages"]) > 2:
@@ -96,21 +96,27 @@ def model_output(data, limits, tools, invoke, emit, persist, elapsed):
         emit("turn", {})
     while True:
         messages, size = fit_context(data, limits, tools, invoke, emit, persist, elapsed)
+        start = len(answer)
         turn = invoke(task_system(data), messages, tools, model_event)
         record_usage(data, turn, size, limits, emit, elapsed())
         # Complete calls remain usable if surrounding prose was cut off.
-        if not turn.truncated or turn.calls:
+        current_text = "".join(answer[start:]) or message_text(data["provider"], turn.message)
+        if turn.calls or (not turn.truncated and current_text.strip()):
             data.pop("output_retries", None)
             return turn, "".join(answer) or message_text(data["provider"], turn.message)
         retries = data.get("output_retries", 0)
         if retries >= 3:
             thoughts = (turn.usage or {}).get("thoughts", 0)
-            raise ValueError(f"Model output remained truncated after 3 retries ({thoughts} thinking tokens in the last response).")
+            raise LimitReached(f"Model output remained incomplete after 3 retries ({thoughts} thinking tokens in the last response).")
         data["output_retries"] = retries + 1
         if message_text(data["provider"], turn.message):
             data["messages"].append(turn.message)
-        nudge = ("Your tool call was cut off. Retry it with smaller arguments or smaller edits."
-                 if turn.partial_call else "Your output was cut off at the token limit. Continue from where you stopped.")
+        if turn.partial_call:
+            nudge = "Your tool call was malformed or cut off. Retry with a valid JSON object and smaller arguments."
+        elif turn.truncated:
+            nudge = "Your output was cut off at the token limit. Continue from where you stopped."
+        else:
+            nudge = "Your response was empty. Make a concrete next tool call or provide a final answer."
         data["messages"].append(user_message(data["provider"], nudge))
         persist()
         check_token_limit(data, limits)
@@ -124,14 +130,39 @@ def check_repetition(data, name, args, result):
     history = data.setdefault("recent_calls", [])
     history.append(identity)
     del history[:-12]
-    count = 0
-    for previous in reversed(history):
-        if previous != identity:
+    consecutive = 0
+    for previous_call, _ in reversed(history):
+        if previous_call != identity[0]:
             break
-        count += 1
-    if count == 3:
-        result["warning"] = "This tool returned the same result three times. Change your approach."
-    return count >= 6
+        consecutive += 1
+    if result.get("modified") and not result.get("warning"):
+        return False
+    occurrences = consecutive
+    if result.get("error") or result.get("reverted") or name in {
+        "list_files", "read_file", "glob", "grep", "git_status", "git_diff", "git_log", "git_show",
+    }:
+        occurrences = max(occurrences, history.count(identity))
+    if occurrences == 3:
+        result["warning"] = "This tool call keeps repeating without progress. Change your approach."
+    return occurrences >= 6
+
+
+def check_stall(data, finished):
+    for item in finished:
+        result = item["result"]
+        if (result.get("error") or result.get("warning") or result.get("diagnostics")
+                or result.get("plan_changed") is False or result.get("exit_code", 0) != 0):
+            continue
+        if result.get("modified") or "changed" not in result:
+            data["stalled_rounds"] = 0
+            return None
+    rounds = data.get("stalled_rounds", 0) + 1
+    data["stalled_rounds"] = rounds
+    if rounds >= 6:
+        raise LimitReached("Six consecutive tool rounds made no progress.")
+    if rounds == 3:
+        return "The last three tool rounds made no progress. Re-read the relevant state or try a different approach."
+    return None
 
 
 class CommandOutput:
