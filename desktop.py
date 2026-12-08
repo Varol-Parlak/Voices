@@ -103,7 +103,7 @@ def run_desktop():
 
             window.expose(pick_project_folder)
             logger.info("Opening Voices at %s", url)
-            webview.start(gui="edgechromium")
+            webview.start(gui="edgechromium", icon=str(BASE_DIR / "templates" / "voices.ico"))
         logger.info("Voices closed.")
 
 
