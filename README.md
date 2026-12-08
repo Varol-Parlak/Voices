@@ -28,6 +28,22 @@ Open [Voices](http://127.0.0.1:5500). Flask serves the HTML, CSS and JavaScript 
 
 The numeric settings are optional. Leave `VOICES_MAX_OUTPUT_TOKENS` and `VOICES_CONTEXT_TOKENS` blank to use the provider defaults in the table below. Leave `VOICES_MAX_CONTEXT_CHARS` blank for no extra character cap, `VOICES_GEMINI_THINKING` blank to use the model's setting, and `VOICES_ENV_PASSTHROUGH` blank to pass only the built-in environment variables. For a lower starting budget on Gemini, set `VOICES_MAX_TOTAL_TOKENS=100000`. The budget is checked between model responses and can be exceeded by the last response.
 
+## Desktop app
+
+On Windows, install the requirements into the checkout's `.venv` and use the Microsoft Edge WebView2 Runtime. From the checkout, launch Voices with PowerShell.
+
+```powershell
+.\.venv\Scripts\python.exe desktop.py
+```
+
+Use `pythonw.exe` in place of `python.exe` to launch without a console. To install a **Voices** shortcut in your Start Menu, run the following. Add `-Desktop` for a desktop shortcut as well.
+
+```powershell
+.\scripts\install_shortcut.ps1
+```
+
+**Browse…** in the desktop **Add project** form opens a Windows folder picker. Voices uses the same settings and storage in the checkout, and logs desktop errors to `memory/desktop.log`. Each checkout allows one desktop window. The browser and CLI entry points still work independently. Run one mode at a time when working with the same task database.
+
 ## Development handoff
 
 Start with the [offline checks](#check-changes). Use the current checkout or a commit that includes the work you're handing off. A fresh clone contains the committed revision. Keep the original machine's `.env`, `goals.json` and `memory/` local. Configure providers and register project paths on the receiving machine.

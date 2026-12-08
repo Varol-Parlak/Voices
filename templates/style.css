@@ -1600,9 +1600,18 @@ textarea#msgInput::placeholder {
   margin: 1rem 0 0.35rem;
 }
 
+.add-project-path-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.add-project-path-row > [hidden] { display: none; }
+
 #addProjectPath {
   box-sizing: border-box;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   padding: 0.5rem;
   font: inherit;
   color: inherit;

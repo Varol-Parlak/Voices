@@ -1,0 +1,86 @@
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+from flask import Flask, Response
+
+from context import start_background_watcher
+from desktop import desktop_instance, serve_locally
+
+
+class DesktopTests(unittest.TestCase):
+    def test_waitress_serves_concurrent_requests_and_closes_open_stream(self):
+        app = Flask(__name__)
+        stream_closed = threading.Event()
+
+        @app.get("/events")
+        def events():
+            def stream():
+                try:
+                    for _ in range(100):
+                        yield "data: update\n\n"
+                        time.sleep(0.05)
+                finally:
+                    stream_closed.set()
+
+            return Response(stream(), mimetype="text/event-stream")
+
+        @app.get("/")
+        def home():
+            return "Voices"
+
+        with ExitStack() as clients:
+            with serve_locally(app) as first, serve_locally(app) as second:
+                self.assertEqual(urlsplit(second).hostname, "127.0.0.1")
+                self.assertGreater(urlsplit(second).port, 0)
+                self.assertNotEqual(first, second)
+                feed = clients.enter_context(urlopen(second + "events", timeout=3))
+                self.assertEqual(feed.headers.get_content_type(), "text/event-stream")
+                self.assertEqual(feed.readline(), b"data: update\n")
+                with urlopen(second, timeout=3) as reply:
+                    self.assertEqual(reply.read(), b"Voices")
+                self.assertFalse(stream_closed.is_set())
+            self.assertTrue(stream_closed.is_set())
+        self.assertFalse(any(thread.name == "Voices HTTP server" for thread in threading.enumerate()))
+        with self.assertRaises(OSError):
+            urlopen(second, timeout=1)
+
+    def test_watcher_stop_releases_observer_after_sync(self):
+        synced = threading.Event()
+
+        def sync(_folders, *, stop_requested):
+            synced.set()
+            return stop_requested.wait(3)
+
+        with patch("context.Observer") as observer, patch("context.configured_folders", return_value={}), \
+                patch("context.sync_all_goals", side_effect=sync):
+            stop = start_background_watcher()
+            try:
+                self.assertTrue(synced.wait(3))
+            finally:
+                stop()
+            stop()
+            observer.return_value.start.assert_called_once_with()
+            observer.return_value.stop.assert_called_once_with()
+            observer.return_value.join.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == "win32", "requires a Windows mutex")
+    def test_rejects_second_instance_per_checkout_and_allows_relaunch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with desktop_instance(root) as first:
+                self.assertTrue(first)
+                with desktop_instance(Path(os.path.normcase(root))) as second:
+                    self.assertFalse(second)
+                with desktop_instance(root / "another-checkout") as other:
+                    self.assertTrue(other)
+            with desktop_instance(root) as relaunched:
+                self.assertTrue(relaunched)

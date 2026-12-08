@@ -1711,6 +1711,29 @@ byId("projectNoteForm").addEventListener("submit", async event => {
 });
 
 /* Event Bindings */
+const browseProjectFolder = byId("browseProjectFolder");
+function updateProjectFolderPicker() {
+  browseProjectFolder.hidden = typeof window.pywebview?.api?.pick_project_folder !== "function";
+}
+window.addEventListener("pywebviewready", updateProjectFolderPicker);
+updateProjectFolderPicker();
+browseProjectFolder.addEventListener("click", async () => {
+  const input = byId("addProjectPath");
+  const error = byId("addProjectError");
+  error.textContent = "";
+  browseProjectFolder.disabled = true;
+  try {
+    const folder = await window.pywebview.api.pick_project_folder();
+    if (folder) {
+      input.value = folder;
+      input.focus();
+    }
+  } catch {
+    error.textContent = "Could not open the folder picker. Enter the path or check the desktop log.";
+  } finally {
+    browseProjectFolder.disabled = false;
+  }
+});
 byId("closeAddProject").addEventListener("click", () => addProjectDialog.close());
 byId("addProjectForm").addEventListener("submit", async event => {
   event.preventDefault();

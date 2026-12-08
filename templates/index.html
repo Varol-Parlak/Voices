@@ -300,7 +300,10 @@
       <button class="action-pill-btn" type="button" id="closeAddProject">Close</button>
     </div>
     <label class="project-path-label" for="addProjectPath">Absolute folder path</label>
-    <input id="addProjectPath" required spellcheck="false" autocomplete="off">
+    <div class="add-project-path-row">
+      <input id="addProjectPath" required spellcheck="false" autocomplete="off">
+      <button class="action-pill-btn" id="browseProjectFolder" type="button" hidden>Browse…</button>
+    </div>
     <p id="addProjectError" role="alert"></p>
     <button class="action-pill-btn" id="submitAddProject" type="submit">Add project</button>
   </form>

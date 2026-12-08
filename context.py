@@ -271,7 +271,7 @@ def indexable(path):
         return False
 
 
-def sync_all_goals(folders=None):
+def sync_all_goals(folders=None, *, stop_requested=None):
     folders = configured_folders() if folders is None else folders
     try:
         cache = json.loads(INDEX_CACHE_FILE.read_text(encoding="utf-8"))
@@ -283,6 +283,8 @@ def sync_all_goals(folders=None):
     for folder, goal in folders.items():
         root = Path(folder)
         for file in ProjectPaths(root).walk(root):
+            if stop_requested is not None and stop_requested.is_set():
+                return False
             if file == INDEX_CACHE_FILE or not indexable(file):
                 continue
             try:
@@ -295,6 +297,9 @@ def sync_all_goals(folders=None):
             if cache.get(key) == revision or index_single_file(file, folder, goal):
                 current[key] = revision
 
+    # Only remove stale entries after a complete scan.
+    if stop_requested is not None and stop_requested.is_set():
+        return False
     indexed = col.get(include=["metadatas"])
     stale = [identifier for identifier, metadata in zip(indexed["ids"], indexed["metadatas"])
              if (metadata["folder"], metadata["file"]) not in found]
@@ -338,14 +343,14 @@ class ProjectFileHandler(FileSystemEventHandler):
                 return
 
 
-def _watcher_loop():
+def _watcher_loop(stop_requested):
     changed = threading.Event()
     observer = Observer()
     observer.start()
     previous = None
     retry = True
     try:
-        while True:
+        while not stop_requested.is_set():
             try:
                 folders = configured_folders()
                 if folders != previous:
@@ -356,20 +361,29 @@ def _watcher_loop():
                     retry = True
                 if changed.is_set() or retry:
                     changed.clear()
-                    retry = not sync_all_goals(folders)
+                    retry = not sync_all_goals(folders, stop_requested=stop_requested)
             except Exception as exc:
                 print(f"[Watcher] Project sync will retry ({type(exc).__name__}).")
                 retry = True
             # Coalesce consecutive writes and reread project settings even without file events.
-            threading.Event().wait(5 if not retry else 15)
+            stop_requested.wait(5 if not retry else 15)
     finally:
         observer.stop()
         observer.join()
 
 
 def start_background_watcher():
-    thread = threading.Thread(target=_watcher_loop, daemon=True)
+    """Start watching projects and return a function that stops and joins the watcher."""
+    stop_requested = threading.Event()
+    thread = threading.Thread(target=_watcher_loop, args=(stop_requested,),
+                              name="Voices project watcher", daemon=True)
     thread.start()
+
+    def stop():
+        stop_requested.set()
+        thread.join()
+
+    return stop
 
 
 def lexical_score(document: str, query: str) -> float:
