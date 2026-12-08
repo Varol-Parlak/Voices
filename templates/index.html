@@ -66,6 +66,8 @@
       </div>
       <div class="chat-header-right">
         <span class="header-status-badge" id="headerStatusBadge" hidden></span>
+        <button class="action-pill-btn" id="openSettings" type="button" title="Settings (Ctrl+,)"
+                aria-keyshortcuts="Control+,">Settings</button>
       </div>
     </header>
 
@@ -306,6 +308,46 @@
     </div>
     <p id="addProjectError" role="alert"></p>
     <button class="action-pill-btn" id="submitAddProject" type="submit">Add project</button>
+  </form>
+</dialog>
+
+<dialog class="command-rules-dialog settings-dialog" id="settingsDialog" aria-labelledby="settingsTitle">
+  <form id="settingsForm" novalidate>
+    <div class="command-rules-header">
+      <h2 id="settingsTitle">Settings</h2>
+      <button class="action-pill-btn" type="button" id="closeSettings">Close</button>
+    </div>
+    <fieldset class="settings-fields" id="settingsFields" disabled>
+      {% for section, fields in settings_sections %}
+      <fieldset class="settings-section">
+        <legend>{{ section }}</legend>
+        {% if loop.first %}
+        <div class="settings-field">
+          <label for="settingsGeminiKey">Gemini API key</label>
+          <input id="settingsGeminiKey" type="password" autocomplete="new-password" maxlength="4096"
+                 aria-describedby="settingsGeminiStatus">
+          <button class="action-pill-btn" type="button" id="clearGeminiKey">Clear key</button>
+          <small id="settingsGeminiStatus"></small>
+        </div>
+        {% endif %}
+        {% for name, label, default in fields %}
+        <div class="settings-field">
+          <label for="settings-{{ name }}">{{ label }}</label>
+          <input id="settings-{{ name }}" name="{{ name }}" maxlength="4096" spellcheck="false" autocomplete="off"
+                 aria-describedby="default-{{ name }}">
+          <button class="action-pill-btn" type="button" data-reset-setting="{{ name }}"
+                  aria-label="Reset {{ label }} to default">Reset</button>
+          <small id="default-{{ name }}">{{ default }}</small>
+        </div>
+        {% endfor %}
+      </fieldset>
+      {% endfor %}
+    </fieldset>
+    <div class="settings-footer">
+      <button class="action-pill-btn" type="submit" id="saveSettings" disabled>Save</button>
+      <p id="settingsStatus" role="status"></p>
+      <p id="settingsError" role="alert"></p>
+    </div>
   </form>
 </dialog>
 

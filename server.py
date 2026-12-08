@@ -13,6 +13,7 @@ from uuid import UUID
 from flask import Flask, Response, jsonify, render_template, request
 from command_runners import settings as runner_settings
 
+from app_settings import SETTINGS_SECTIONS, read_settings, save_settings
 from local_open import open_local
 from project_paths import owned_worktree
 from project_registry import configured_folders, register_project
@@ -28,8 +29,9 @@ def project_options():
     return configured_folders()
 
 
-def create_app(database=None, *, permissions=None):
+def create_app(database=None, *, permissions=None, env_path=None):
     launch_token = secrets.token_urlsafe(32)
+    env_path = Path(env_path) if env_path is not None else BASE_DIR / ".env"
     app = Flask(__name__, static_folder=str(BASE_DIR / "templates"), static_url_path="",
                 template_folder=str(BASE_DIR / "templates"))
     app.config.update(TRUSTED_HOSTS=["localhost", "127.0.0.1", "[::1]"], MAX_CONTENT_LENGTH=12 * 1024 * 1024)
@@ -74,7 +76,21 @@ def create_app(database=None, *, permissions=None):
     @app.get("/")
     @app.get("/index.html")
     def home():
-        return render_template("index.html", launch_token=launch_token)
+        return render_template("index.html", launch_token=launch_token, settings_sections=SETTINGS_SECTIONS)
+
+    @app.get("/api/settings")
+    def read_app_settings():
+        try:
+            return jsonify(read_settings(env_path))
+        except (OSError, UnicodeError):
+            return jsonify(error="Could not read the Voices settings file."), 500
+
+    @app.put("/api/settings")
+    def update_app_settings():
+        try:
+            return jsonify(save_settings(env_path, request.get_json()))
+        except (OSError, UnicodeError, sqlite3.Error):
+            return jsonify(error="Could not save the Voices settings file. Check its permissions and try again."), 500
 
     @app.get("/api/options")
     def options():

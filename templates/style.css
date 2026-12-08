@@ -1570,6 +1570,48 @@ textarea#msgInput::placeholder {
 .command-rules-dialog ul { list-style: none; margin: 0; padding: 0; }
 .command-rules-dialog code { overflow-wrap: anywhere; }
 
+.settings-dialog {
+  max-width: min(680px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+}
+
+#settingsForm { display: flex; flex-direction: column; gap: 0.7rem; }
+.settings-fields {
+  border: 0;
+  margin: 0;
+  padding: 0 0.3rem 0 0;
+  min-width: 0;
+  max-height: 65dvh;
+  overflow: auto;
+}
+.settings-section {
+  border: 1px solid var(--border-strong);
+  border-radius: 0.5rem;
+  margin: 0.5rem 0 0.9rem;
+  min-width: 0;
+}
+.settings-section legend { color: var(--text-secondary); padding: 0 0.4rem; }
+.settings-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.25rem 0.5rem;
+  align-items: center;
+  margin: 0 0 0.65rem;
+}
+.settings-field label, .settings-field small { grid-column: 1 / -1; }
+.settings-field input {
+  min-width: 0;
+  color: inherit;
+  background: var(--box-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 0.35rem;
+  padding: 0.4rem 0.55rem;
+}
+.settings-field small { color: var(--text-secondary); }
+.settings-footer { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+.settings-footer p { margin: 0; }
+#settingsError { color: var(--red); }
+
 .worktree-dialog {
   width: min(55rem, calc(100vw - 2rem));
   max-height: 88vh;

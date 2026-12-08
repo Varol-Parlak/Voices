@@ -16,7 +16,7 @@ py -3.12 -m venv .venv
 Choose a chat provider. Use a model that supports tools for project tasks.
 
 - **Ollama** works without a `.env`. Start Ollama locally and run `ollama pull llama3.1:8b`.
-- **Gemini** uses `.env` in the checkout. Copy `.env.example` to `.env`, set `GEMINI_API_KEY`, and set `VOICES_GEMINI_MODELS` to a comma-separated list of model IDs available to your API project. Restart Voices after changing `.env` and keep the key out of Git.
+- **Gemini** uses `.env` in the checkout. Open **Settings** to enter your API key and a comma-separated list of model IDs available to your API project. For terminal setup, copy `.env.example` to `.env` and edit `GEMINI_API_KEY` and `VOICES_GEMINI_MODELS`. Keep the key out of Git.
 
 For optional indexed project context, start Ollama and run `ollama pull nomic-embed-text`, regardless of which provider handles chat. The structured file search tools work without embeddings. For image analysis, run `ollama pull minicpm-v`.
 
@@ -43,6 +43,10 @@ Use `pythonw.exe` in place of `python.exe` to launch without a console. To insta
 ```
 
 **Browse…** in the desktop **Add project** form opens a Windows folder picker. Voices uses the same settings and storage in the checkout, and logs desktop errors to `memory/desktop.log`. Each checkout allows one desktop window. The browser and CLI entry points still work independently. Run one mode at a time when working with the same task database.
+
+## Settings
+
+Open **Settings** in the header or press **Ctrl+,** in the browser or desktop app. Save updates the checkout's `.env` and reloads the model list. New tasks use the updated limits. Reset a field and save to restore its default. To remove a stored Gemini key, choose **Clear key** and save. The CLI reads the same `.env` when launched.
 
 ## Development handoff
 

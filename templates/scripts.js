@@ -1781,6 +1781,111 @@ byId("projectNoteForm").addEventListener("submit", async event => {
 });
 
 /* Event Bindings */
+const settingsDialog = byId("settingsDialog");
+const settingsForm = byId("settingsForm");
+const geminiKeyInput = byId("settingsGeminiKey");
+let settingsSnapshot = null;
+let clearStoredKey = false;
+let settingsSession = 0;
+
+function fillSettings(snapshot) {
+  settingsSnapshot = snapshot;
+  for (const [name, value] of Object.entries(snapshot.values)) {
+    settingsForm.elements.namedItem(name).value = value;
+  }
+  clearStoredKey = false;
+  geminiKeyInput.value = "";
+  geminiKeyInput.placeholder = snapshot.gemini_api_key_set ? "Enter a replacement key" : "Enter an API key";
+  byId("clearGeminiKey").disabled = !snapshot.gemini_api_key_set;
+  byId("settingsGeminiStatus").textContent = snapshot.gemini_api_key_set ? "An API key is configured." : "No API key is configured.";
+}
+
+async function openSettings() {
+  if (document.querySelector("dialog[open]")) return;
+  const session = ++settingsSession;
+  const fields = byId("settingsFields");
+  settingsSnapshot = null;
+  settingsForm.reset();
+  fields.disabled = byId("saveSettings").disabled = true;
+  byId("settingsStatus").textContent = "Loading settings…";
+  byId("settingsError").textContent = "";
+  byId("settingsGeminiStatus").textContent = "";
+  settingsDialog.showModal();
+  try {
+    const snapshot = await api("/api/settings");
+    if (session !== settingsSession || !settingsDialog.open) return;
+    fillSettings(snapshot);
+    fields.disabled = byId("saveSettings").disabled = false;
+    byId("settingsStatus").textContent = "";
+  } catch (error) {
+    if (session !== settingsSession || !settingsDialog.open) return;
+    byId("settingsStatus").textContent = "";
+    byId("settingsError").textContent = error.message;
+  }
+}
+
+byId("openSettings").addEventListener("click", openSettings);
+byId("closeSettings").addEventListener("click", () => settingsDialog.close());
+settingsDialog.addEventListener("close", () => {
+  settingsSession++;
+  geminiKeyInput.value = "";
+});
+settingsForm.addEventListener("click", event => {
+  const reset = event.target.closest("[data-reset-setting]");
+  if (!reset) return;
+  const input = settingsForm.elements.namedItem(reset.dataset.resetSetting);
+  input.value = "";
+  input.focus();
+});
+byId("clearGeminiKey").addEventListener("click", () => {
+  clearStoredKey = true;
+  geminiKeyInput.value = "";
+  byId("settingsGeminiStatus").textContent = "The key will be removed when you save.";
+});
+geminiKeyInput.addEventListener("input", () => {
+  clearStoredKey = false;
+  byId("settingsGeminiStatus").textContent = geminiKeyInput.value.trim() ? "The new key will be used when you save."
+    : settingsSnapshot?.gemini_api_key_set ? "An API key is configured." : "No API key is configured.";
+});
+settingsForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const save = byId("saveSettings");
+  if (save.disabled || !settingsSnapshot) return;
+  const session = settingsSession;
+  const errorEl = byId("settingsError");
+  const notice = byId("settingsStatus");
+  const fields = byId("settingsFields");
+  const changes = {};
+  for (const [name, previous] of Object.entries(settingsSnapshot.values)) {
+    const value = settingsForm.elements.namedItem(name).value.trim();
+    if (value !== previous) changes[name] = value;
+  }
+  const newKey = geminiKeyInput.value.trim();
+  if (newKey || clearStoredKey) changes.GEMINI_API_KEY = newKey;
+  errorEl.textContent = "";
+  notice.textContent = "Saving…";
+  fields.disabled = save.disabled = true;
+  try {
+    const snapshot = await api("/api/settings", changes, "PUT");
+    if (session === settingsSession && settingsDialog.open) {
+      fillSettings(snapshot);
+      notice.textContent = "Settings saved.";
+    }
+    try {
+      await loadOptions();
+    } catch {
+      if (session === settingsSession && settingsDialog.open) notice.textContent = "Settings saved. Model list refresh failed.";
+    }
+  } catch (failure) {
+    if (session === settingsSession && settingsDialog.open) {
+      notice.textContent = "";
+      errorEl.textContent = failure.message;
+    }
+  } finally {
+    if (session === settingsSession && settingsDialog.open) fields.disabled = save.disabled = false;
+  }
+});
+
 const browseProjectFolder = byId("browseProjectFolder");
 function updateProjectFolderPicker() {
   browseProjectFolder.hidden = typeof window.pywebview?.api?.pick_project_folder !== "function";
@@ -1910,6 +2015,10 @@ document.addEventListener("click", event => {
 });
 
 document.addEventListener("keydown", event => {
+  if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === ",") {
+    event.preventDefault();
+    openSettings();
+  }
   if (event.key === "Escape") {
     closeAllMenus();
     closeMobileSidebar();
