@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 
+from gemini_thinking import thinking_levels
 from project_paths import APP_DATA, resolve_path
 from prompts import build_system_prompt
 
@@ -54,6 +55,9 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
         raise ValueError("Set GEMINI_API_KEY in the backend environment.")
     if provider == "gemini" and model not in models()["gemini"]:
         raise ValueError("Select a model configured in VOICES_GEMINI_MODELS.")
+    thinking_level = data.get("thinking_level")
+    if thinking_level is not None and (provider != "gemini" or thinking_level not in thinking_levels(model)):
+        raise ValueError("Select a thinking level supported by the chosen Gemini model.")
     flex = data.get("flex", False)
     if type(flex) is not bool:
         raise ValueError("Flex must be a boolean.")
@@ -86,4 +90,6 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
               "flex": provider == "gemini" and flex, "goal": goal, "voice": voice,
               "prompt": prompt, "use_context": use_context,
               "exploration": bool(project and exploration), "explorer_model": explorer_model if project and exploration else ""}
+    if thinking_level is not None:
+        config["thinking_level"] = thinking_level
     return config, lambda: render_system(config, project or None, voices=voices, build_prompt=build_prompt)

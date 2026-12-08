@@ -235,6 +235,35 @@ function updateUndoControls(task) {
   syncStatusBar();
 }
 
+function selectedThinkingLevel() {
+  if (state.provider !== "gemini") return "";
+  const choices = options?.gemini_thinking_levels?.[state.model] || [];
+  const saved = sessionStorage.getItem(`voices-thinking-${state.model}`);
+  return choices.includes(saved) ? saved : "";
+}
+
+function renderThinkingPicker() {
+  const picker = byId("thinkingPicker");
+  picker.hidden = state.provider !== "gemini" || !state.model;
+  if (picker.hidden) return;
+
+  const choices = options?.gemini_thinking_levels?.[state.model] || [];
+  const current = selectedThinkingLevel();
+  const meter = byId("thinkingMeter");
+  const bars = { minimal: 1, low: 1, medium: 2, high: 3 };
+  [...meter.children].forEach((bar, index) => bar.classList.toggle("is-filled", index < (bars[current] || 0)));
+  byId("thinkingLabel").textContent = `Thinking: ${current ? formatName(current) : "Default"}`;
+  const menu = byId("thinkingMenu");
+  menu.replaceChildren();
+  for (const level of ["", ...choices]) {
+    const hint = !level ? (choices.length ? "Use Settings or the model default" : "This model has no adjustable levels") : "";
+    menu.append(createPopoverItem(level ? formatName(level) : "Default", hint, level === current, () => {
+      sessionStorage.setItem(`voices-thinking-${state.model}`, level);
+      renderThinkingPicker();
+    }));
+  }
+}
+
 function syncToolbarLabels() {
   byId("projectLabel").textContent = state.project ? projectName(state.project) : "General chat";
   byId("voiceLabel").textContent = state.voice ? formatName(state.voice) : "Default";
@@ -474,6 +503,7 @@ function syncAllMenusAndLabels() {
   renderProjectMenu();
   renderVoiceMenu();
   renderModelMenu();
+  renderThinkingPicker();
   renderPermissionMenu();
 }
 
@@ -481,6 +511,7 @@ const menuPairs = [
   ["projectPickerBtn", "projectMenu"],
   ["voicePickerBtn", "voiceMenu"],
   ["modelPickerBtn", "modelMenu"],
+  ["thinkingPickerBtn", "thinkingMenu"],
   ["permissionPickerBtn", "permissionMenu"],
 ];
 
@@ -1576,6 +1607,7 @@ async function send() {
         provider: state.provider,
         model: state.model,
         flex: state.provider === "gemini" && state.flex,
+        thinking_level: selectedThinkingLevel() || undefined,
         exploration: Boolean(state.project && state.exploration),
         explorer_model: state.explorerProvider === state.provider ? state.explorerModel : "",
         project: state.project,

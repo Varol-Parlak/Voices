@@ -14,6 +14,7 @@ from flask import Flask, Response, jsonify, render_template, request
 from command_runners import settings as runner_settings
 
 from app_settings import SETTINGS_SECTIONS, read_settings, save_settings
+from gemini_thinking import thinking_levels
 from local_open import open_local
 from project_paths import owned_worktree
 from project_registry import configured_folders, register_project
@@ -94,8 +95,10 @@ def create_app(database=None, *, permissions=None, env_path=None):
 
     @app.get("/api/options")
     def options():
-        return jsonify(models=model_catalog(), projects=project_options(), voices=list(voice_options()),
-                       gemini_configured=bool(os.getenv("GEMINI_API_KEY")), local_open=sys.platform == "win32")
+        models = model_catalog()
+        return jsonify(models=models, projects=project_options(), voices=list(voice_options()),
+                       gemini_configured=bool(os.getenv("GEMINI_API_KEY")), local_open=sys.platform == "win32",
+                       gemini_thinking_levels={model: thinking_levels(model) for model in models["gemini"]})
 
     @app.post("/api/open-local")
     def open_local_target():

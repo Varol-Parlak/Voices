@@ -12,6 +12,7 @@ from pathlib import Path
 from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule
 from command_runners import CommandRunners, settings as runner_settings
 from explorers import Explorers, MAX_CHILDREN, settle
+from gemini_thinking import thinking_value
 from handoffs import NOTES_LIMIT, capture, describe
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, trim_pinned_results, user_message
@@ -149,6 +150,7 @@ class Tasks:
         result["voice"] = data.get("voice") or ""
         result["use_context"] = bool(data.get("use_context", True))
         result["flex"] = data.get("flex", False)
+        result["thinking_level"] = data.get("thinking_level")
         result["usage"] = data.get("usage", {})
         result["lead_usage"] = data.get("lead_usage", {})
         result["exploration"] = bool(data.get("exploration"))
@@ -265,7 +267,7 @@ class Tasks:
             if old:
                 summary = self._summary(old, db)
                 saved = json.loads(old["data"])
-                keys = ("project", "provider", "model", "mode", "prompt", "voice", "use_context")
+                keys = ("project", "provider", "model", "mode", "prompt", "voice", "use_context", "thinking_level")
                 if (summary["conversation"] != conversation or summary["flex"] != config.get("flex", False)
                         or summary["exploration"] != bool(config.get("exploration"))
                         or summary["explorer_model"] != (config.get("explorer_model") or "")
@@ -598,8 +600,12 @@ class Tasks:
 
     def _run(self, task, data, emit, check_cancelled, *, execution=None, checkout=None):
         provider, model = data["provider"], data["model"]
-        input_limit, output_limit, _ = model_limits(provider, model)
+        input_limit, output_limit, supports_thinking = model_limits(provider, model)
         limits = Limits.load(provider, input_limit, output_limit)
+        level = data.get("thinking_level")
+        if level is not None and supports_thinking is False:
+            raise ValueError("This Gemini model does not support changing its thinking level. Choose Default.")
+        thinking = thinking_value(model, level) if provider == "gemini" and level is not None else limits.thinking
         if data.get("max_total_tokens") is not None:
             limits = replace(limits, total=data["max_total_tokens"])
         remaining = data.get("remaining_seconds", limits.seconds)
@@ -649,7 +655,7 @@ class Tasks:
             self._persist(task, data)
         def invoke(system, messages, tools, callback):
             nonlocal end
-            kwargs = {"thinking": limits.thinking} if limits.thinking is not None else {}
+            kwargs = {"thinking": thinking} if thinking is not None else {}
             if provider == "ollama":
                 kwargs["num_ctx"] = limits.ollama_ctx
             if data.get("seed") is not None:

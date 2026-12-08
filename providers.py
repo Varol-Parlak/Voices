@@ -168,7 +168,7 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *
         if exc.code in (401, 403):
             raise ValueError("Gemini credentials or model access were rejected.") from exc
         if exc.code == 400 and "thinking_config" in flex_options:
-            raise ValueError("Gemini rejected VOICES_GEMINI_THINKING. Choose a setting supported by this model.") from exc
+            raise ValueError("Gemini rejected the thinking setting. Choose a level supported by this model.") from exc
         if flex and exc.code in (400, 404):
             raise ValueError(f"Gemini rejected the Flex request (HTTP {exc.code}). "
                              "Check whether the model and API project support Flex and any requested tools.") from exc

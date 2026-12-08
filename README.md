@@ -48,6 +48,8 @@ Use `pythonw.exe` in place of `python.exe` to launch without a console. To insta
 
 Open **Settings** in the header or press **Ctrl+,** in the browser or desktop app. Save updates the checkout's `.env` and reloads the model list. New tasks use the updated limits. Reset a field and save to restore its default. To remove a stored Gemini key, choose **Clear key** and save. The CLI reads the same `.env` when launched.
 
+When a Gemini model is selected, use **Thinking** beside the model picker to choose the effort for new tasks. The available levels depend on the model. **Default** uses the Settings value or Gemini's own default.
+
 ## Development handoff
 
 Start with the [offline checks](#check-changes). Use the current checkout or a commit that includes the work you're handing off. A fresh clone contains the committed revision. Keep the original machine's `.env`, `goals.json` and `memory/` local. Configure providers and register project paths on the receiving machine.

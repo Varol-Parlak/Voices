@@ -1238,6 +1238,25 @@ textarea#msgInput::placeholder {
   cursor: default;
 }
 
+.thinking-meter {
+  display: inline-flex;
+  gap: 2px;
+  align-items: end;
+  height: 12px;
+}
+
+.thinking-meter i {
+  width: 3px;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: 0.25;
+}
+
+.thinking-meter i:nth-child(1) { height: 5px; }
+.thinking-meter i:nth-child(2) { height: 8px; }
+.thinking-meter i:nth-child(3) { height: 11px; }
+.thinking-meter i.is-filled { opacity: 1; }
+
 .toolbar-pill.is-edit {
   color: var(--text);
   background: transparent;
