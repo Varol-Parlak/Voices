@@ -41,6 +41,7 @@ const flexPreference = "voices-gemini-flex";
 
 let conversation = sessionStorage.getItem("voices-conversation") || crypto.randomUUID();
 let taskId = null;
+let viewedTask = null;
 let source = null;
 let answerWrap = null;
 let answerRaw = "";
@@ -319,6 +320,17 @@ function renderProjectMenu() {
     }
   }
   if (state.project) {
+    if (options.local_open) {
+      const project = state.project;
+      for (const [title, action] of [["Open in VS Code", "vscode"], ["Open in Explorer", "explorer"],
+                                     ["Open Terminal", "terminal"]]) {
+        const item = createPopoverItem(title, "", false, () => run(() =>
+          api("/api/open-local", { project, action, target: "." })));
+        item.setAttribute("role", "menuitem");
+        item.removeAttribute("aria-checked");
+        menu.append(item);
+      }
+    }
     const notes = createPopoverItem("Project notes", "", false, () => run(openProjectNote));
     notes.setAttribute("role", "menuitem");
     notes.removeAttribute("aria-checked");
@@ -530,6 +542,46 @@ async function loadOptions() {
   }
 }
 
+function fileScope() {
+  if (!options?.local_open) return null;
+  if (viewedTask?.id === taskId && viewedTask?.project) return { task_id: viewedTask.id };
+  return !taskId && state.project ? { project: state.project } : null;
+}
+
+function fileLink(target, label, scope, line, error = errorEl) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "file-link";
+  button.textContent = label;
+  button.title = "Open in VS Code. Shift-click to reveal in Explorer.";
+  button.addEventListener("click", async event => {
+    error.textContent = "";
+    try {
+      const action = event.shiftKey ? "explorer" : "vscode";
+      await api("/api/open-local", { ...scope, target, action, line: action === "vscode" ? line : undefined });
+    } catch (failure) {
+      error.textContent = failure.message;
+    }
+  });
+  return button;
+}
+
+function appendFileReferences(container, text, scope = fileScope()) {
+  if (!scope) {
+    container.append(document.createTextNode(text));
+    return;
+  }
+  const pattern = /[a-z][a-z0-9+.-]*:\/\/[^\s<>]+|(?<![\w./\\:@%+-])((?:[\w.-]+[/\\])*[\w-]+(?:\.[\w-]+)*\.[a-z][\w-]{0,15})(?::([1-9]\d{0,9}))?(?![\w/\\:@-])/gi;
+  let cursor = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (!match[1]) continue;
+    container.append(document.createTextNode(text.slice(cursor, match.index)),
+                     fileLink(match[1], match[0], scope, match[2] ? Number(match[2]) : undefined));
+    cursor = match.index + match[0].length;
+  }
+  container.append(document.createTextNode(text.slice(cursor)));
+}
+
 /* Safe XSS-free Markdown Renderer */
 function renderInline(text) {
   const frag = document.createDocumentFragment();
@@ -538,13 +590,20 @@ function renderInline(text) {
   let match;
   while ((match = tokenRegex.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      frag.append(document.createTextNode(text.slice(lastIndex, match.index)));
+      appendFileReferences(frag, text.slice(lastIndex, match.index));
     }
     const token = match[0];
     if (token.startsWith("`")) {
       const code = document.createElement("code");
       code.className = "inline-code";
-      code.textContent = token.slice(1, -1);
+      const value = token.slice(1, -1);
+      const filename = /^((?:[\w .-]+[/\\])*[\w .-]+\.[a-z][\w-]{0,15})(?::([1-9]\d{0,9}))?$/i.exec(value);
+      const scope = fileScope();
+      if (scope && filename) {
+        code.append(fileLink(filename[1], value, scope, filename[2] ? Number(filename[2]) : undefined));
+      } else {
+        code.textContent = value;
+      }
       frag.append(code);
     } else if (token.startsWith("**")) {
       const strong = document.createElement("strong");
@@ -572,7 +631,7 @@ function renderInline(text) {
     lastIndex = tokenRegex.lastIndex;
   }
   if (lastIndex < text.length) {
-    frag.append(document.createTextNode(text.slice(lastIndex)));
+    appendFileReferences(frag, text.slice(lastIndex));
   }
   return frag;
 }
@@ -810,6 +869,7 @@ function addNotice(message, isError = false) {
 function renderDiff(diffText) {
   const container = document.createElement("div");
   container.className = "diff-view";
+  const scope = fileScope();
   for (const line of diffText.split("\n")) {
     const row = document.createElement("div");
     row.className = "diff-line";
@@ -817,13 +877,19 @@ function renderDiff(diffText) {
     else if (line.startsWith("+")) row.classList.add("diff-add");
     else if (line.startsWith("-")) row.classList.add("diff-del");
     else if (line.startsWith("@@")) row.classList.add("diff-hunk");
-    row.textContent = line;
+    const file = /^(\+\+\+ b\/)([^\t]+)(\t.*)?$/.exec(line);
+    if (scope && file) {
+      row.append(file[1], fileLink(file[2], file[2], scope), file[3] || "");
+    } else {
+      row.textContent = line;
+    }
     container.append(row);
   }
   return container;
 }
 
-function addStepCard(title, content, { open = false, badge = "", badgeKind = "", isDiff = false } = {}) {
+function addStepCard(title, content, { open = false, badge = "", badgeKind = "", isDiff = false,
+                                    fileReferences = false } = {}) {
   chat.querySelector(".welcome-hero")?.remove();
   const card = document.createElement("details");
   card.className = "step-card";
@@ -849,7 +915,8 @@ function addStepCard(title, content, { open = false, badge = "", badgeKind = "",
     body.append(renderDiff(content));
   } else {
     pre = document.createElement("pre");
-    pre.textContent = content;
+    if (fileReferences) appendFileReferences(pre, content);
+    else pre.textContent = content;
     body.append(pre);
   }
 
@@ -1036,7 +1103,7 @@ function renderToolResult(data) {
   if (!text) text = data.name === "git_diff" || data.name === "git_show" ? "No visible changes." : JSON.stringify(data, null, 2);
   const [card] = addStepCard(
     `${formatName(data.name)} result`, text,
-    { open: Boolean(data.diff && data.changed), badge, badgeKind, isDiff: Boolean(data.diff) },
+    { open: Boolean(data.diff && data.changed), badge, badgeKind, isDiff: Boolean(data.diff), fileReferences: true },
   );
   if (data.diagnostics?.length) {
     const diagnostics = document.createElement("p");
@@ -1137,7 +1204,9 @@ function applyTaskEvent(kind, data, id) {
       addNotice(data.message, false);
       break;
     case "summary":
-      if (Array.isArray(data.changed) && data.changed.length) addStepCard("Files changed", data.changed.join("\n"));
+      if (Array.isArray(data.changed) && data.changed.length) {
+        addStepCard("Files changed", data.changed.join("\n"), { fileReferences: true });
+      }
       break;
     case "undo":
       addNotice(`Undid changes to ${data.path}.`, false);
@@ -1152,6 +1221,7 @@ async function openTask(id) {
   taskId = id;
   const task = await api(`/api/tasks/${id}`);
   if (taskId !== id) return;
+  viewedTask = task;
   conversation = task.conversation;
   sessionStorage.setItem("voices-conversation", conversation);
   sessionStorage.setItem("voices-task", id);
@@ -1903,10 +1973,23 @@ async function showReview(id, page = 0) {
   ];
   if (review.origin_head) revisions.push(`Origin HEAD ${review.origin_head}`);
   if (review.commits.length) revisions.push(`Commits\n${review.commits.join("\n")}`);
-  if (review.files.length) revisions.push(`Changed files\n${review.files.join("\n")}`);
-  if (review.binary.length) revisions.push(`Binary files\n${review.binary.join("\n")}`);
   if (review.diffstat) revisions.push(review.diffstat);
   byId("reviewDetails").textContent = revisions.join("\n\n");
+  const canOpen = options?.local_open && review.has_worktree;
+  const files = byId("reviewFiles");
+  files.replaceChildren();
+  for (const [label, paths] of [["Changed files", review.files], ["Binary files", review.binary]]) {
+    if (!paths.length) continue;
+    const list = document.createElement("pre");
+    list.append(label);
+    for (const path of paths) {
+      list.append("\n", canOpen ? fileLink(path, path, { task_id: id, worktree: true }, undefined,
+                                          byId("reviewError")) : path);
+    }
+    files.append(list);
+  }
+  byId("reviewOpenCode").hidden = !canOpen;
+  byId("reviewOpenExplorer").hidden = !canOpen;
   byId("reviewMessage").textContent = review.truncated ? `${review.message} The preview is truncated.` : review.message;
   byId("reviewPatch").textContent = review.patch;
   byId("reviewPatch").hidden = !review.patch;
@@ -1923,6 +2006,19 @@ byId("reviewTask").addEventListener("click", () => run(async () => {
   await showReview(taskId);
   if (displayedReview?.id === taskId && !reviewDialog.open) reviewDialog.showModal();
 }));
+
+for (const [control, action] of [["reviewOpenCode", "vscode"], ["reviewOpenExplorer", "explorer"]]) {
+  byId(control).addEventListener("click", async () => {
+    if (displayedReview?.id !== taskId) return;
+    const error = byId("reviewError");
+    error.textContent = "";
+    try {
+      await api("/api/open-local", { task_id: taskId, worktree: true, target: ".", action });
+    } catch (failure) {
+      error.textContent = failure.message;
+    }
+  });
+}
 
 for (const [control, direction] of [["reviewPrevious", -1], ["reviewNext", 1]]) {
   byId(control).addEventListener("click", () => run(async () => {
@@ -1986,6 +2082,7 @@ byId("newChat").addEventListener("click", () => {
   source?.close();
   source = null;
   taskId = null;
+  viewedTask = null;
   answerWrap = null;
   answerRaw = "";
   conversation = crypto.randomUUID();

@@ -316,8 +316,11 @@
   </form>
   <p id="reviewMessage" role="status"></p>
   <pre id="reviewDetails"></pre>
+  <div id="reviewFiles"></div>
   <pre id="reviewPatch" tabindex="0" aria-label="Reviewed patch"></pre>
   <div class="review-actions">
+    <button class="action-pill-btn" type="button" id="reviewOpenCode" hidden>Open worktree in VS Code</button>
+    <button class="action-pill-btn" type="button" id="reviewOpenExplorer" hidden>Open worktree in Explorer</button>
     <button class="action-pill-btn" type="button" id="reviewPrevious">Previous page</button>
     <button class="action-pill-btn" type="button" id="reviewNext">Next page</button>
     <button class="action-pill-btn" type="button" id="reviewApply">Apply to checkout</button>

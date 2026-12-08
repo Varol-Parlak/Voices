@@ -169,6 +169,11 @@ class Worktrees:
             raise ReviewError("The owned worktree or its task branch is missing or has changed.")
         return path
 
+    def open_checkout(self, review, origin):
+        if review["state"] not in {"open", "ready", "empty", "blocked", "kept", "applied"}:
+            raise ReviewError("This task worktree is unavailable.")
+        return self.validate_checkout(review, origin)
+
     def work_status(self, root, *, ignored=False):
         raw = self.command(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
                            "--ignore-submodules=none", "--ignored=matching" if ignored else "--ignored=no")
@@ -315,12 +320,20 @@ class Worktrees:
             raise ReviewError("Choose a valid diff page.")
         result = {**self.summary(review), "files": [], "binary": [], "commits": [], "diffstat": "",
                   "patch": "", "page": page, "next_page": None, "origin_head": None, "can_apply": False,
-                  "truncated": False}
+                  "truncated": False, "has_worktree": False}
         if not review["tip"] or review["state"] in {"discarded", "attention", "applying", "discarding"}:
+            if review["state"] in {"open", "blocked"}:
+                try:
+                    self.open_checkout(review, self.ensure_origin(review))
+                except (OSError, ValueError):
+                    pass
+                else:
+                    result["has_worktree"] = True
             return result
 
         with self.lock(review) as origin:
             checkout = self.pinned_checkout(review, origin, review["tip"])
+            result["has_worktree"] = True
             base, tip = review["base"], review["tip"]
             result["files"] = self.changes(review, checkout, tip)
             result["binary"] = self.binary_paths(checkout, base, tip)

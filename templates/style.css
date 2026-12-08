@@ -1595,6 +1595,18 @@ textarea#msgInput::placeholder {
   flex-wrap: wrap;
 }
 
+.file-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--blue-hover);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+  overflow-wrap: anywhere;
+}
+
 .project-path-label {
   display: block;
   margin: 1rem 0 0.35rem;

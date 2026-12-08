@@ -60,6 +60,8 @@ Start with the [offline checks](#check-changes). Use the current checkout or a c
 
 Open the project picker, choose **Add project**, enter the absolute path to an existing folder, and submit. The project appears in the picker. Select it when you're ready to use it. Repeated submissions reuse the existing entry. Registration errors appear in the form without disturbing your current task.
 
+On Windows, the project menu opens the selected folder in VS Code, File Explorer, or a terminal. **View diff** can open the task worktree. Click a file path in a response or diff list to open it in VS Code. Shift-click it to reveal it in Explorer. Install VS Code's command-line launcher on `PATH` to use its open action.
+
 Voices stores registrations in the local `goals.json`. Use `goals.example.json` as a template to add optional keywords and a profile under `knowledge`. If `goals.json` is absent, Voices reads legacy `projects.json` and preserves its entries when you add a new project. A malformed registry must be repaired before registration can resume.
 
 Use **General chat** for a conversation without project tools. Add a Markdown file named `p_<voice>.md` under `profiles` to add an option to the **Voice** menu.

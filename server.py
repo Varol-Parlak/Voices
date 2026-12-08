@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -12,6 +13,8 @@ from uuid import UUID
 from flask import Flask, Response, jsonify, render_template, request
 from command_runners import settings as runner_settings
 
+from local_open import open_local
+from project_paths import owned_worktree
 from project_registry import configured_folders, register_project
 from prompts import build_system_prompt
 from providers import model_catalog
@@ -76,7 +79,36 @@ def create_app(database=None, *, permissions=None):
     @app.get("/api/options")
     def options():
         return jsonify(models=model_catalog(), projects=project_options(), voices=list(voice_options()),
-                       gemini_configured=bool(os.getenv("GEMINI_API_KEY")))
+                       gemini_configured=bool(os.getenv("GEMINI_API_KEY")), local_open=sys.platform == "win32")
+
+    @app.post("/api/open-local")
+    def open_local_target():
+        data = request.get_json()
+        if not isinstance(data, dict) or type(data.get("worktree", False)) is not bool:
+            raise ValueError("Specify a local file or folder to open.")
+        task_id = data.get("task_id")
+        task = tasks.get(str(UUID(str(task_id)))) if task_id is not None else None
+        project = task["project"] if task else data.get("project")
+        if task and data.get("project") not in (None, project):
+            raise ValueError("The selected project does not match this task.")
+        if not isinstance(project, str) or project not in project_options():
+            raise ValueError("Select a configured project folder.")
+
+        args = data.get("target"), data.get("action"), data.get("line")
+        if task and task.get("review"):
+            review = tasks.review_record(task["id"])
+            origin = tasks.worktrees.ensure_origin(review)
+            checkout = tasks.worktrees.open_checkout(review, origin)
+            root = checkout if data.get("worktree") else checkout / review["folder"]
+            if root.resolve() != root or not root.is_relative_to(checkout):
+                raise ValueError("The task project folder moved.")
+            with owned_worktree(checkout, origin):
+                open_local(root, *args)
+        elif data.get("worktree"):
+            raise ValueError("Select a task with a worktree.")
+        else:
+            open_local(project, *args)
+        return jsonify(ok=True)
 
     @app.post("/api/projects")
     def add_project():
