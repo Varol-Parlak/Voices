@@ -129,10 +129,12 @@ function copyIconSvg() {
   }, [rect, path]);
 }
 
+const launchToken = document.querySelector('meta[name="voices-token"]').content;
+
 async function api(path, data, method = "POST") {
   const response = await fetch(path, data === undefined ? {} : {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Voices-Token": launchToken },
     body: JSON.stringify(data),
   });
   const payload = await response.json().catch(() => ({}));
@@ -868,7 +870,7 @@ function showApproval(action, id) {
   header.className = "approval-header";
   const title = document.createElement("span");
   title.className = "approval-title";
-  title.textContent = `Approve ${call.name.replaceAll("_", " ")}?`;
+  title.textContent = action.verification ? "Approve project verification?" : `Approve ${call.name.replaceAll("_", " ")}?`;
   const dir = document.createElement("span");
   dir.className = "approval-dir";
   dir.textContent = action.directory;
@@ -1036,6 +1038,14 @@ function renderToolResult(data) {
     `${formatName(data.name)} result`, text,
     { open: Boolean(data.diff && data.changed), badge, badgeKind, isDiff: Boolean(data.diff) },
   );
+  if (data.diagnostics?.length) {
+    const diagnostics = document.createElement("p");
+    diagnostics.className = "tool-result-note";
+    diagnostics.textContent = data.diagnostics.map(item =>
+      [item.line && `Line ${item.line}`, item.message].filter(Boolean).join(": ")
+    ).join("\n");
+    card.querySelector(".step-card-body").append(diagnostics);
+  }
   if (data.truncated || data.warning) {
     const details = document.createElement("p");
     details.className = "tool-result-note";
@@ -1459,6 +1469,7 @@ async function send() {
       try {
         const response = await fetch("/upload_image", {
           method: "POST",
+          headers: { "X-Voices-Token": launchToken },
           body,
           signal: controller.signal,
         });

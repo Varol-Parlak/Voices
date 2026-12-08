@@ -12,6 +12,7 @@ from unittest.mock import patch
 from prompts import build_system_prompt, project_instructions, project_top
 from providers import ModelTurn
 from server import create_app
+from web_test_support import web_client
 from task_tools import validate
 
 
@@ -86,7 +87,7 @@ class PromptTests(unittest.TestCase):
         first = ModelTurn({"role": "assistant", "tool_calls": [{"function": call}]}, [call])
         final = ModelTurn({"role": "assistant", "content": "Done"}, [])
         task = str(uuid.uuid4())
-        client = create_app(self.root / "tasks.sqlite3").test_client()
+        client = web_client(create_app(self.root / "tasks.sqlite3"))
         url = f"/api/tasks/{task}"
         config = {"id": task, "conversation": task, "project": str(self.root), "mode": "read",
                   "provider": "ollama", "model": "mock", "prompt": "Plan the task."}

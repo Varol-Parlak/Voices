@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from providers import ModelTurn
 from server import create_app
+from web_test_support import web_client
 from voices_cli import main as cli_main, run_headless
 from worktrees import Worktrees
 
@@ -50,7 +51,7 @@ class WorktreeTests(unittest.TestCase):
 
     def start_app(self):
         self.app = create_app(self.db, permissions=self.db.parent / "permissions.json")
-        self.client = self.app.test_client()
+        self.client = web_client(self.app)
 
     def git(self, *args, check=True):
         return subprocess.run(["git", "-C", str(self.origin), *args], check=check, capture_output=True,
@@ -139,7 +140,7 @@ class WorktreeTests(unittest.TestCase):
         before = self.state()
         view, second_view = self.view(first), self.view(second)
         with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(lambda _: self.review(first, "apply", view, client=self.app.test_client()), range(2)))
+            results = list(pool.map(lambda _: self.review(first, "apply", view, client=web_client(self.app)), range(2)))
         self.assertEqual([result.status_code for result in results], [200, 200], [r.json for r in results])
         after = self.state()
         self.assertEqual(after[0], b"first task\n")

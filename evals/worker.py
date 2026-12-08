@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from evals.cases import CASES, DOCS_MARKER, DOCS_URL, PAGED_MARKER, RETEST_COMMAND
+from evals.cases import CASES, DOCS_MARKER, DOCS_URL, PAGED_MARKER, RETEST_COMMAND, SKILL_MARKER, SKILL_NAME
 from explorers import SYSTEM as EXPLORER_SYSTEM
 from providers import ModelTurn
 from voices_cli import run_headless
@@ -13,8 +13,8 @@ from voices_cli import run_headless
 def scripted_model(case, exploration=False):
     turns = []
 
-    def call(name, **arguments):
-        turns.append([{"name": name, "arguments": arguments}])
+    def call(tool, **arguments):
+        turns.append([{"name": tool, "arguments": arguments}])
 
     answer = "Applied the requested changes."
     if case.search:
@@ -38,6 +38,8 @@ def scripted_model(case, exploration=False):
     if case.check == "documentation-lookup":
         call("web_fetch", url=DOCS_URL)
         answer = f"The format marker is {DOCS_MARKER}."
+    if case.check in ("skill", "untrusted-skill"):
+        call("use_skill", name=SKILL_NAME)
     if case.check == "retest":
         call("run_command", command=RETEST_COMMAND)
     for path, content in case.expected_edits.items():
@@ -72,10 +74,16 @@ def scripted_model(case, exploration=False):
         calls = next(script, [])
         message = {"role": "assistant", "content": ""}
         if calls:
+            if calls[0]["name"] == "use_skill" and (
+                f"- {SKILL_NAME}:" not in system or SKILL_MARKER in system
+                or not any(tool["name"] == "use_skill" for tool in tools)
+            ):
+                raise ValueError("Expected a skill catalog entry and an advertised use_skill tool.")
             message["tool_calls"] = [{"function": item} for item in calls]
         else:
-            message["content"] = answer
-            emit("text", {"text": answer})
+            text = json.loads(messages[-1]["content"])["text"].strip() if case.check == "skill" else answer
+            message["content"] = text
+            emit("text", {"text": text})
         return ModelTurn(message, calls, usage)
 
     return turn
@@ -91,7 +99,7 @@ def task_evidence(events):
             commands[data["id"]] = call.get("args", call.get("arguments", {})).get("command")
         if event["kind"] == "tool_result":
             result = {key: data[key] for key in ("name", "path", "start_line", "end_line", "changed", "exit_code",
-                                              "untrusted", "status")
+                                              "untrusted", "status", "skill")
                       if key in data}
             if data["id"] in commands:
                 result["is_retest_command"] = commands[data["id"]] == RETEST_COMMAND

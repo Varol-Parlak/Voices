@@ -15,6 +15,7 @@ from evals.run import decode_worker, run_case
 from evals.verify import verify
 from providers import ModelTurn
 from server import create_app
+from web_test_support import web_client
 from voices_cli import run_headless, usage_totals
 
 
@@ -39,8 +40,8 @@ class HeadlessTests(unittest.TestCase):
         self.request = {"project": str(self.project), "provider": "ollama", "model": "fixture",
                         "mode": "edit", "prompt": "Inspect the fixture."}
         self.sent = []
-        self.client = create_app(self.root / "web.sqlite3",
-                                 permissions=self.root / "web-permissions.json").test_client()
+        self.client = web_client(create_app(self.root / "web.sqlite3",
+                                 permissions=self.root / "web-permissions.json"))
 
     def web_task(self, desired):
         task = str(uuid4())

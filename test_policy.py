@@ -12,6 +12,7 @@ from command_policy import Permissions, evaluate, risk_flags, suggest_rule, toke
 from process_tools import scrub_environment
 from providers import ModelTurn
 from server import create_app
+from web_test_support import web_client
 from task_tools import APP_DATA, execute, validate
 
 
@@ -84,7 +85,7 @@ class PolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             permissions = root / "private" / "permissions.json"
-            client = create_app(root / "tasks.sqlite3", permissions=permissions).test_client()
+            client = web_client(create_app(root / "tasks.sqlite3", permissions=permissions))
             command = {"name": "run_command", "arguments": {"command": "echo Voices-policy"}}
             tool = ModelTurn({"role": "assistant", "tool_calls": [{"function": command}]}, [command])
             answer = ModelTurn({"role": "assistant", "content": "done"}, [])

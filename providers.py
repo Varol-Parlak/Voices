@@ -4,12 +4,16 @@ import os
 import json
 import random
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
 
 import httpx
 import ollama
 from dotenv import load_dotenv
+from pydantic import ValidationError
+
+from skills import PINNED_TEXT_LIMIT, pinned_start
 
 load_dotenv()
 
@@ -18,6 +22,7 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 FLEX_TIMEOUT_MS = 900_000
 FLEX_MAX_RETRIES = 4
 FLEX_RETRY_CODES = (429, 503)
+PINNED = {"use_skill"}
 
 
 @dataclass
@@ -57,6 +62,9 @@ def request_turn(provider, model, system, messages, tools, emit, checkpoint, max
 def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *, num_ctx=16384, seed=None,
                  request_timeout=None):
     client = ollama.Client(host=OLLAMA_URL, timeout=request_timeout or 90)
+    text, thinking, calls = [], [], []
+    usage = None
+    truncated = partial_call = False
     try:
         metadata = client.show(model)
         if model.endswith((":cloud", "-cloud")) or getattr(metadata, "remote_model", None):
@@ -69,12 +77,7 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *
             stream=True, options={"num_predict": max_output, "num_ctx": num_ctx,
                                   **({"seed": seed} if seed is not None else {})},
         )
-        text = []
-        thinking = []
-        calls = []
-        usage = None
-        truncated = False
-        with stream:
+        with closing(stream):
             for chunk in stream:
                 checkpoint()
                 if getattr(chunk, "done", False):
@@ -87,6 +90,9 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *
                 for call in chunk.message.tool_calls or []:
                     calls.append(call.model_dump(mode="json", exclude_none=True))
                 truncated |= getattr(chunk, "done_reason", None) == "length"
+    except (ValidationError, json.JSONDecodeError):
+        # The SDK validates each streamed packet before yielding it.
+        partial_call = True
     except (OSError, httpx.HTTPError) as exc:
         raise ValueError("Could not reach local Ollama. Start Ollama and try again.") from exc
     except ollama.ResponseError as exc:
@@ -98,7 +104,8 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *
         message["tool_calls"] = calls
         if thinking:
             message["thinking"] = "".join(thinking)
-    return ModelTurn(message, [call["function"] for call in calls], usage, truncated)
+    return ModelTurn(message, [call["function"] for call in calls], usage,
+                     truncated or partial_call, partial_call)
 
 
 def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *, flex, thinking=None, seed=None,
@@ -304,7 +311,7 @@ def clear_tool_results(provider, messages, upto, keep_last):
     rounds = [index for index, item in enumerate(messages) if item.get("role") == model_role and calls(item)]
     cut = rounds[-keep_last] if keep_last and len(rounds) > keep_last else len(messages) if not keep_last else upto
     if cut <= upto:
-        return messages, upto
+        return trim_pinned_results(provider, messages), upto
     output = list(messages)
     current = []
     index_in_round = 0
@@ -314,7 +321,9 @@ def clear_tool_results(provider, messages, upto, keep_last):
             current, index_in_round = calls(item), 0
         elif provider == "ollama" and item.get("role") == "tool":
             call = current[index_in_round] if index_in_round < len(current) else {}
-            output[index] = {**item, "content": json.dumps(cleared_result(item.get("tool_name"), call))}
+            name = item.get("tool_name")
+            if name not in PINNED:
+                output[index] = {**item, "content": json.dumps(cleared_result(name, call))}
             index_in_round += 1
         elif provider == "gemini" and any("function_response" in part for part in item.get("parts", [])):
             parts = []
@@ -322,13 +331,55 @@ def clear_tool_results(provider, messages, upto, keep_last):
                 if "function_response" in part:
                     response = part["function_response"]
                     call = current[index_in_round] if index_in_round < len(current) else {}
-                    part = {**part, "function_response": {
-                        **response, "response": cleared_result(response.get("name"), call)
-                    }}
+                    name = response.get("name")
+                    if name not in PINNED:
+                        part = {**part, "function_response": {**response, "response": cleared_result(name, call)}}
                     index_in_round += 1
                 parts.append(part)
             output[index] = {**item, "parts": parts}
-    return output, cut
+    return trim_pinned_results(provider, output), cut
+
+
+def trim_pinned_results(provider, messages, limit=PINNED_TEXT_LIMIT):
+    locations, results = [], []
+
+    def track(index, part_index, result):
+        if isinstance(result, dict) and isinstance(result.get("text"), str) and result["text"]:
+            locations.append((index, part_index))
+            results.append(result)
+
+    for index, item in enumerate(messages):
+        if provider == "gemini":
+            for part_index, part in enumerate(item.get("parts", [])):
+                response = part.get("function_response", {})
+                if response.get("name") in PINNED:
+                    track(index, part_index, response.get("response"))
+        elif item.get("role") == "tool" and item.get("tool_name") in PINNED:
+            try:
+                result = json.loads(item.get("content", ""))
+            except (TypeError, ValueError):
+                continue
+            track(index, None, result)
+
+    start = pinned_start(results, limit)
+    if not start:
+        return messages
+    output = list(messages)
+    for (index, part_index), result in zip(locations[:start], results[:start], strict=True):
+        call = {"args": {"name": result.get("skill"), "file": result.get("file")}}
+        item = output[index]
+        if part_index is None:
+            replacement = cleared_result(item["tool_name"], call)
+            output[index] = {**item, "content": json.dumps(replacement)}
+        else:
+            parts = list(item["parts"])
+            part = parts[part_index]
+            response = part["function_response"]
+            parts[part_index] = {**part, "function_response": {
+                **response, "response": cleared_result(response["name"], call),
+            }}
+            output[index] = {**item, "parts": parts}
+    return output
 
 
 def cleared_result(name, call):

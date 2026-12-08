@@ -2,13 +2,14 @@
 
 import json
 import os
+import secrets
 import sqlite3
 import tempfile
 import time
 from pathlib import Path
 from uuid import UUID
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, render_template, request
 from command_runners import settings as runner_settings
 
 from project_registry import configured_folders, register_project
@@ -25,15 +26,27 @@ def project_options():
 
 
 def create_app(database=None, *, permissions=None):
-    app = Flask(__name__, static_folder=str(BASE_DIR / "templates"), static_url_path="")
+    launch_token = secrets.token_urlsafe(32)
+    app = Flask(__name__, static_folder=str(BASE_DIR / "templates"), static_url_path="",
+                template_folder=str(BASE_DIR / "templates"))
     app.config.update(TRUSTED_HOSTS=["localhost", "127.0.0.1", "[::1]"], MAX_CONTENT_LENGTH=12 * 1024 * 1024)
     tasks = Tasks(database or BASE_DIR / "memory" / "tasks.sqlite3", permissions=permissions)
 
     @app.before_request
     def same_origin():
         origin = request.headers.get("Origin")
-        if origin and origin != request.host_url.rstrip("/"):
+        # Accessing host_url validates Host against Flask's trusted-host list.
+        local_origin = request.host_url.rstrip("/")
+        if origin is not None and origin != local_origin:
             return jsonify(error="Open Voices directly on its local address."), 403
+        if request.path.startswith("/api/") or request.path == "/upload_image":
+            fetch_site = request.headers.get("Sec-Fetch-Site")
+            if fetch_site not in (None, "same-origin", "none"):
+                return jsonify(error="Open Voices directly on its local address."), 403
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                supplied = request.headers.get("X-Voices-Token", "")
+                if not secrets.compare_digest(supplied.encode("utf-8"), launch_token.encode("ascii")):
+                    return jsonify(error="Reload Voices to refresh its launch token."), 403
 
     @app.after_request
     def secure_response(response):
@@ -41,6 +54,9 @@ def create_app(database=None, *, permissions=None):
             "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; "
             "frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
         )
+        if request.path in ("/", "/index.html", "/upload_image") or request.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
@@ -53,8 +69,9 @@ def create_app(database=None, *, permissions=None):
         return jsonify(error="Task not found."), 404
 
     @app.get("/")
+    @app.get("/index.html")
     def home():
-        return app.send_static_file("index.html")
+        return render_template("index.html", launch_token=launch_token)
 
     @app.get("/api/options")
     def options():

@@ -13,15 +13,17 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 from pathlib import Path
 from itertools import batched
 
 from command_policy import working_directory_command
-from edit_tools import apply_edit, normalize_newlines
+from edit_tools import apply_edit, apply_unified_diff, normalize_newlines
 from git_tools import git_result
 from search_tools import glob_result, grep_result
 from process_tools import scrub_environment
 from project_paths import APP_DATA, ProjectPaths, resolve_path
+from skills import SKILL_FILE
 from task_runtime import CommandOutput
 from tool_registry import Param, ToolSpec, normalize_object
 
@@ -100,6 +102,11 @@ SPECS = {spec.name: spec for spec in (
         "path": FILE_PATH, "edits": Param("array", "Edits to apply.", minimum=1, maximum=50,
                                         items=Param("object", "One edit.", items=EDIT_PARAMS)),
     }, EDIT_MODE, mutates_files=True),
+    ToolSpec("apply_patch", "Apply an exact single-file unified diff after reading the file.", {
+        "path": FILE_PATH,
+        "patch": Param("string", "Unified diff hunks with optional --- and +++ file headers.",
+                       min_length=1, max_length=MAX_FILE),
+    }, EDIT_MODE, mutates_files=True),
     ToolSpec("write_file", "Create a file or replace all content after reading the existing file.", {
         "path": FILE_PATH, "content": Param("string", "New UTF-8 file content.", max_length=MAX_FILE),
     }, EDIT_MODE, mutates_files=True),
@@ -126,19 +133,35 @@ SPECS = {spec.name: spec for spec in (
                               min_length=1, max_length=2000),
         "mode": Param("string", "Read-only exploration.", required=False, default="explore", enum=("explore",)),
     }, PROJECT_MODES),
+    ToolSpec("use_skill", "Load the instructions or a supporting text file for a skill listed in the catalog.", {
+        "name": Param("string", "Skill name."),
+        "file": Param("string", "Relative text file inside the skill. Defaults to SKILL.md.",
+                      required=False, default=SKILL_FILE),
+    }, PROJECT_MODES),
 )}
 APPROVED = {"delete_file", "run_command", "web_fetch"}
 
 
-def schemas(mode, *, exploration=False, explorer=False):
+def schemas(mode, *, exploration=False, explorer=False, skills=False):
     return [spec.schema() for spec in SPECS.values() if mode in spec.modes
-            and (not explorer or spec.name in EXPLORER_TOOLS) and (exploration or spec.name != "spawn_agent")]
+            and (not explorer or spec.name in EXPLORER_TOOLS) and (exploration or spec.name != "spawn_agent")
+            and (skills or spec.name != "use_skill")]
 
 
 def prepare_call(root, mode, name, args, checkpoint):
     spec = SPECS.get(name)
     if spec is None or mode not in spec.modes:
         raise ValueError("Tool is unavailable in this permission mode.")
+    if isinstance(args, str):
+        if len(args) > 4_000_000:
+            raise ValueError("Tool arguments are too large. Retry with a smaller JSON object.")
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSON at line {exc.lineno}, column {exc.colno}. "
+                             "Retry the tool with a JSON object and correctly quoted values.") from None
+        except RecursionError:
+            raise ValueError("Tool arguments are nested too deeply. Retry with a simpler JSON object.") from None
     normalized = normalize_object(spec.params, args)
     if name == "update_plan" and sum(item["status"] == "in_progress" for item in normalized["plan"]) > 1:
         raise ValueError("At most one plan step may be in_progress.")
@@ -164,6 +187,8 @@ def execute(root, mode, name, args, approved, emit, checkpoint, output_limit, re
         raise ValueError("Documentation fetch requires a task origin approval.")
     if name == "spawn_agent":
         raise ValueError("Exploration requires an opted-in parent task.")
+    if name == "use_skill":
+        raise ValueError("Loading a skill requires an active task.")
     if name == "update_plan":
         return {"ok": True}
     if name.startswith("git_"):
@@ -226,7 +251,7 @@ def change_file(root, path, name, args, reads=None):
         raise ValueError("New files require empty old_text.")
     if creating and path.exists():
         raise FileExistsError("This file already exists.")
-    if not creating and not path.exists() and name in ("edit_file", "multi_edit"):
+    if not creating and not path.exists() and name in ("edit_file", "multi_edit", "apply_patch"):
         raise ValueError("File does not exist. Use write_file to create it.")
     data = b"" if creating else read_bytes(path)
     original_mode = None if creating else path.stat().st_mode
@@ -252,6 +277,8 @@ def change_file(root, path, name, args, reads=None):
     else:
         if name == "write_file":
             updated = args["content"]
+        elif name == "apply_patch":
+            updated = apply_unified_diff(original, args["patch"], relative)
         else:
             edits = args["edits"] if name == "multi_edit" else [args]
             updated = original
@@ -280,6 +307,7 @@ def change_file(root, path, name, args, reads=None):
                 parent.mkdir(exist_ok=True)
     if resolve_path(root, relative) != path:
         raise ValueError("The file path now points to a different location.")
+    diagnostics = file_diagnostics(path, updated) if replacement is not None else []
     write_revision(path, before_revision, replacement, original_mode)
     after_revision = None if replacement is None else digest(replacement)
     if reads is not None:
@@ -292,12 +320,32 @@ def change_file(root, path, name, args, reads=None):
         fromfile=f"a/{relative}", tofile=f"b/{relative}", lineterm="",
     ))
     return {
-        "changed": relative, "diff": diff, "deleted": name == "delete_file", **information,
+        "changed": relative, "diff": diff, "deleted": name == "delete_file",
+        **({"diagnostics": diagnostics} if diagnostics else {}), **information,
         "_undo": {
             "before": None if creating else base64.b64encode(data).decode("ascii"),
             "before_revision": before_revision, "mode": original_mode, "after_revision": after_revision,
         },
     }
+
+
+def file_diagnostics(path, text):
+    suffix = path.suffix.lower()
+    try:
+        if suffix in {".py", ".pyi"}:
+            # Compile validates syntax and scope without executing project code.
+            compile(text.lstrip("\ufeff"), path.name, "exec", dont_inherit=True)
+        elif suffix == ".toml":
+            tomllib.loads(text)
+        elif suffix == ".json" and path.name.lower() not in {
+            "tsconfig.json", "jsconfig.json", "settings.json", "launch.json", "tasks.json", "extensions.json",
+        }:
+            json.loads(text.lstrip("\ufeff"))
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        return [{"severity": "error", "line": getattr(exc, "lineno", None),
+                 "column": getattr(exc, "offset", getattr(exc, "colno", None)),
+                 "message": str(getattr(exc, "msg", str(exc)))[:500]}]
+    return []
 
 
 def check_revision(path, expected):

@@ -6,23 +6,39 @@ Voices runs project tools and stores tasks on your computer. When you select Gem
 
 ## Set up
 
-Use Python 3.12, Git, and Ollama. Start Ollama, then pull a chat model.
+Run the PowerShell commands from the checkout that contains `server.py`. Use Python 3.12 and Git. If the Windows Python launcher is unavailable, run `-m venv .venv` with the full path to your Python 3.12 executable.
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-ollama pull llama3.1:8b
-ollama pull nomic-embed-text
+```
+
+Choose a chat provider. Use a model that supports tools for project tasks.
+
+- **Ollama** works without a `.env`. Start Ollama locally and run `ollama pull llama3.1:8b`.
+- **Gemini** uses `.env` in the checkout. Copy `.env.example` to `.env`, set `GEMINI_API_KEY`, and set `VOICES_GEMINI_MODELS` to a comma-separated list of model IDs available to your API project. Restart Voices after changing `.env` and keep the key out of Git.
+
+For optional indexed project context, start Ollama and run `ollama pull nomic-embed-text`, regardless of which provider handles chat. The structured file search tools work without embeddings. For image analysis, run `ollama pull minicpm-v`.
+
+```powershell
 .\.venv\Scripts\python.exe server.py
 ```
 
-Open http://127.0.0.1:5500. If the Windows Python launcher is unavailable, use the full path to Python 3.12 instead of the first command.
-
-Use a model that supports tools for project work. The embedding model is required for project search. Install `minicpm-v` with Ollama if you want to send images. Image analysis uses Ollama.
-
-Ollama works with an empty `.env`. To enable Gemini, create `.env` in the checkout you run, add `GEMINI_API_KEY` and set `VOICES_GEMINI_MODELS` to a comma-separated list of model IDs available to your API project. Restart Voices. Keep the key out of Git.
+Open [Voices](http://127.0.0.1:5500). Flask serves the HTML, CSS and JavaScript directly on the local address. The server validates the request host and any supplied origin. Requests that change state, including image uploads, require the current launch token. Reload the page after restarting Voices.
 
 The numeric settings are optional. Leave `VOICES_MAX_OUTPUT_TOKENS` and `VOICES_CONTEXT_TOKENS` blank to use the provider defaults in the table below. Leave `VOICES_MAX_CONTEXT_CHARS` blank for no extra character cap, `VOICES_GEMINI_THINKING` blank to use the model's setting, and `VOICES_ENV_PASSTHROUGH` blank to pass only the built-in environment variables. For a lower starting budget on Gemini, set `VOICES_MAX_TOTAL_TOKENS=100000`. The budget is checked between model responses and can be exceeded by the last response.
+
+## Development handoff
+
+Start with the [offline checks](#check-changes). Use the current checkout or a commit that includes the work you're handing off. A fresh clone contains the committed revision. Keep the original machine's `.env`, `goals.json` and `memory/` local. Configure providers and register project paths on the receiving machine.
+
+| Area | Start here |
+| --- | --- |
+| Browser and API | [`templates/index.html`](templates/index.html), [`templates/scripts.js`](templates/scripts.js) and [`templates/style.css`](templates/style.css) implement the UI. [`server.py`](server.py) serves it and streams task activity through `/api/tasks/<id>/events`. |
+| Task lifecycle | [`server.py`](server.py) and [`voices_cli.py`](voices_cli.py) share request preparation in [`task_request.py`](task_request.py) and the SQLite-backed task engine in [`tasks.py`](tasks.py). [`task_runtime.py`](task_runtime.py) handles model turns, usage and context compaction. |
+| Models and skills | [`providers.py`](providers.py) handles Ollama and Gemini. [`prompts.py`](prompts.py) builds task prompts. [`skills.py`](skills.py) discovers skills and loads guidance on demand. |
+| Project tools and permissions | [`task_tools.py`](task_tools.py) defines the tools. [`project_paths.py`](project_paths.py) controls file visibility. [`command_policy.py`](command_policy.py) handles approvals, [`command_runners.py`](command_runners.py) runs commands, and [`worktrees.py`](worktrees.py) manages Git checkouts and review. |
+| Project index and verification | [`context.py`](context.py) and [`memory.py`](memory.py) handle indexed context and embeddings. Root-level `test_*.py` files cover individual modules and end-to-end flows. [`evals/cases.py`](evals/cases.py) defines replay fixtures. |
 
 ## Add a project
 
@@ -36,8 +52,8 @@ Structured file tools, Git views and indexed context hide credential files, priv
 
 ## Run a task
 
-1. Select a project, provider, and model. **Read only** offers `list_files`, paged `read_file`, `glob`, `grep`, `git_status`, `git_diff`, `git_log`, `git_show`, and `update_plan`. **Edit files** adds `edit_file`, `multi_edit`, `write_file`, `delete_file`, and `run_command`.
-2. Enter a request. Git edit tasks start in a private worktree from the recorded commit. Open task activity to inspect tool calls, command output, and diffs. Voices tracks file reads and revisions per task. Read an existing file before editing or overwriting it. `multi_edit` applies its replacements in order and saves only when every edit matches.
+1. Select a project, provider, and model. **Read only** offers `list_files`, paged `read_file`, `glob`, `grep`, `git_status`, `git_diff`, `git_log`, `git_show`, and `update_plan`. **Edit files** adds `edit_file`, `multi_edit`, `apply_patch`, `write_file`, `delete_file`, and `run_command`.
+2. Enter a request. Git edit tasks start in a private worktree from the recorded commit. Open task activity to inspect tool calls, command output, and diffs. Voices tracks file reads and revisions per task. Read an existing file before editing or overwriting it. `multi_edit` applies its replacements in order and saves only when every edit matches. `edit_file` can match changes in indentation or trailing whitespace and shows nearby lines when the text differs. `apply_patch` accepts exact unified diff hunks for one existing file and uses the same read, revision and undo tracking.
 3. Review commands in the approval card. **Approve once** authorizes the action. **Allow for this task** saves a command prefix until the task ends. **Always allow** saves the shown prefix for this project. Use **Command rules** to review and remove saved prefixes. The built-in allowlist only covers the shell built-in for printing the working directory. Deletion always requires approval.
 4. Use **Stop** to cancel and **Continue** to resume a cancelled or interrupted task. Round, time, and task-token limits interrupt work and Continue grants a fresh allowance. If a prior command or edit may have run before an interruption, Voices reports the uncertainty and asks the model to inspect the current state.
 5. For finished Git edit tasks, open **View diff** and decide whether to apply, keep, or discard the worktree. Use **Undo file changes** on legacy and non-Git tasks to restore changes recorded by their file tools. Voices checks recorded revisions before restoring files.
@@ -49,6 +65,14 @@ For project tasks, Voices reads `AGENTS.md` from the Git root down to the select
 The sidebar groups saved tasks by conversation. **New chat** starts another conversation. The local task database is `memory/tasks.sqlite3`. The project index is under `memory/chroma`.
 
 For a supported Gemini model, turn on **Flex (50% off)** next to the model picker to use Google's discounted inference tier. The browser tab remembers the toggle, and each new task uses the setting at send time. You can change it between turns in the same conversation. Voices allows up to 15 minutes per Flex attempt and retries HTTP 429 and 503 up to four times on Flex. Time spent on Flex requests and retry waits is excluded from the task's normal execution budget.
+
+## Project verification
+
+For an edit task, Voices looks for `.voices/verify.txt` in the selected project. Put one test or lint command on a single line, such as `python -m unittest discover`. In Git projects, commit the file before starting the task so it is available in the task worktree. Without an explicit command, Voices looks for npm test or lint scripts, pytest configuration, a `tests/` folder with Python tests, or root-level Python tests alongside `requirements.txt`.
+
+After edits or shell activity that could change files, Voices runs the selected check before completing the task. It uses the selected command runner and the usual approval rules. It sends failures back so the model can fix the code and try again. An unresolved or declined check interrupts the task. Use **Continue** to resume it. In the CLI, use an approved command prefix for a trusted check that needs to run without interaction.
+
+Structured edits return syntax diagnostics for Python, TOML and standard JSON. If calls repeat or the model repeatedly makes no progress, Voices sends feedback and can interrupt the task early. When Ollama returns a malformed or cut-off tool call, Voices asks it to retry with valid JSON.
 
 ## Select a command runner
 
@@ -69,6 +93,20 @@ Follow-up requests in the same project, conversation and provider can see prior 
 Open **Read-only explorers** in the project menu and enable the feature before sending a task. Choose an explorer from the lead model's provider or use the lead model. Explorers share the task checkout and service tier. They can search and read code and Git history. The lead owns edits, commands, verification and the final answer.
 
 Voices reserves part of the task token budget before starting explorations and includes reported explorer usage in the task totals. Each explorer's activity shows its model, tier, report and separate usage. Treat explorer reports as reference material and verify consequential findings.
+
+## Skills
+
+Put personal skills in `skills/<name>/SKILL.md` in the Voices application folder or project skills in `.voices/skills/<name>/SKILL.md` under the selected project. A project skill takes precedence over a personal skill with the same name.
+
+```markdown
+---
+name: release-check
+description: Verify the release checklist.
+---
+Review the changelog and run the release checks documented by the project.
+```
+
+The name must match the folder and use up to 64 lowercase letters, digits, or hyphens, starting with a letter or digit. In project tasks with skills available, Voices lists skill names and descriptions in the system prompt. The lead model can call `use_skill` in either permission mode to read `SKILL.md` or a supporting `.md` or `.txt` file inside the skill folder. User requests, project instructions and built-in approval checks take precedence. Git edit tasks see project skills from the recorded commit, so commit project skill changes before testing them in **Edit files**.
 
 ## Fetch documentation
 
@@ -102,58 +140,60 @@ The usage footer shows cumulative input, output, and cached tokens when the prov
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -v
+.\.venv\Scripts\python.exe -m evals.run --output "$env:TEMP\voices-offline.json"
 node --check templates/scripts.js
 ```
 
-The suite uses mocked model responses and does not consume Gemini credits. The HTTP smoke test exercises real Git and test commands against a temporary fixture. It uses an ephemeral
-loopback port when available and Flask's HTTP test client in restricted environments.
+The tests and scripted evals run without Ollama or Gemini credentials. Keep Git on PATH for the Git-backed tests and evals. The HTTP smoke test exercises real Git and test commands against a temporary fixture, using a free local port when available and Flask's test client in restricted environments. The JavaScript syntax check requires Node.js.
+
+If Git reports `missing config value GIT_CONFIG_VALUE_0` during test discovery, rerun affected tests by name in a fresh Python process with `.\.venv\Scripts\python.exe -m unittest -v module.Class.test_name`.
 
 ## Run from the terminal
 
 ```powershell
-python voices_cli.py run --project C:\Code\my-project --provider ollama --model llama3.1:8b --mode edit --prompt "Fix the failing test" --max-total-tokens 20000 --json result.json
+.\.venv\Scripts\python.exe voices_cli.py run --project C:\Code\my-project --provider ollama --model llama3.1:8b --mode edit --prompt "Fix the failing test" --max-total-tokens 20000 --json result.json
 ```
 
-The CLI uses the web task engine with a private database and permission store per invocation. Git edit tasks retain review state in `memory/headless`. Run the printed `python voices_cli.py review TASK_ID view` command to inspect the checkpoint. Pass the displayed revisions to `review TASK_ID apply --tip TIP --head ORIGIN_HEAD`, use `keep --tip TIP` to retain the branch, or use `discard --tip TIP --confirm` to remove it. You can give the CLI an existing folder directly. Use `--tier flex` with Gemini when the model supports it. Use `--no-context` to skip optional indexed context for a registered project. Logs go to stderr, the final answer goes to stdout, and `--json` saves the outcome, usage and events. Treat that file as local task history because events can contain project excerpts and command output.
+The CLI uses the web task engine with a private database and permission store per invocation. Git edit tasks retain review state in `memory/headless`. Use `.\.venv\Scripts\python.exe voices_cli.py review TASK_ID view` with the task ID printed by the run to inspect the checkpoint. Pass the displayed revisions to `review TASK_ID apply --tip TIP --head ORIGIN_HEAD`, use `keep --tip TIP` to retain the branch, or use `discard --tip TIP --confirm` to remove it. You can give the CLI an existing folder directly. Use `--tier flex` with Gemini when the model supports it. Use `--no-context` to skip optional indexed context for a registered project. Logs go to stderr, the final answer goes to stdout, and `--json` saves the outcome, usage and events. Treat that file as local task history because events can contain project excerpts and command output.
 
 The CLI rejects actions that require approval. For a command you trust, pass a whole-token prefix such as `--auto-approve-prefix "python -m unittest"`. The grant applies to that invocation, respects saved project deny rules, and cannot approve the file deletion tool or recognized deleting commands. Test modules and other granted programs run with your local account. Exit codes are `0` for a completed task, `1` for a task failure, `2` for invalid arguments or output errors, `3` for a task interrupted by its limits, and `130` for cancellation.
 
 ## Replay and compare evals
 
 ```powershell
-python -m evals.run --output offline-a.json
-python -m evals.run --output offline-b.json
-python -m evals.compare offline-a.json offline-b.json
+.\.venv\Scripts\python.exe -m evals.run --output offline-a.json
+.\.venv\Scripts\python.exe -m evals.run --output offline-b.json
+.\.venv\Scripts\python.exe -m evals.compare offline-a.json offline-b.json
 ```
 
-Use `--list` to list cases, pass `--case NAME` for each case to run, and set `--repeats` to repeat them on fresh fixtures. The default scripted provider exercises real task tools and the trusted verifier offline. Reports record the verifier outcome separately from task completion, along with case revision, task rounds, tool counts, latency and usage. A token category is `null` if any model turn omitted it. A dirty harness revision carries a `+dirty` suffix. Comparison pairs repeats with the same fixture revision and marks missing pairs and incompatible verifier modes.
+Use `--list` to list cases, pass `--case NAME` for each case to run, and set `--repeats` to repeat them on fresh fixtures. The default scripted provider exercises real task tools and the verifier offline. Eval runs use their fixture verifier in place of the project verification gate. Use `--case skill-guidance --case untrusted-project-skill` to replay the skill-loading and approval cases. Reports record the verifier outcome separately from task completion, along with case revision, task rounds, tool counts, latency and usage. A token category is `null` if any model turn omitted it. A dirty harness revision carries a `+dirty` suffix. Comparison pairs repeats with the same fixture revision and marks missing pairs and incompatible verifier modes.
 
 Run a capped live eval only when you want model-quality measurements.
 
 ```powershell
-python -m evals.run --case boundary-bug --provider ollama --model llama3.1:8b --max-total-tokens 10000 --timeout 120 --yes --output live.json
+.\.venv\Scripts\python.exe -m evals.run --case boundary-bug --provider ollama --model llama3.1:8b --max-total-tokens 10000 --timeout 120 --yes --output live.json
 ```
 
 Gemini runs require your configured model and credentials. Set `--tier flex` or `--seed` when supported by your provider and model. The run prints the configured token exposure before inference. A provider turn can overshoot the cap, and missing usage cannot be counted. The task has a wall-clock limit per fixture. Use `--trust-project-code` to enable behavioral oracles and the live test–fix–retest case. This runs edited fixture code with local account permissions, a scrubbed environment, and a separate verifier working directory. The default live verifier inspects file contents and Python structure without executing edited code, so a different but equivalent implementation may need the behavioral oracle. Offline replay runs the bundled retest fixture with its exact test command.
 
 Eval exit codes are `0` when all tasks pass verification, `1` for any failed or inconclusive case, `2` for invalid arguments or output errors, and `130` for cancellation. Completed case records are saved after each run.
 
-## Manual Gemini smoke test
+### Compare explorer configurations
 
-To exercise the explorer experiment offline, run both arms with the same budget and fixtures.
+To exercise explorers offline, run both configurations with the same budget and fixtures.
 
 ```powershell
-python -m evals.run --exploration off --output explorers-off.json
-python -m evals.run --exploration on --output explorers-on.json
-python -m evals.compare explorers-off.json explorers-on.json
-python -m evals.run --case documentation-lookup --output documentation.json
+.\.venv\Scripts\python.exe -m evals.run --exploration off --output explorers-off.json
+.\.venv\Scripts\python.exe -m evals.run --exploration on --output explorers-on.json
+.\.venv\Scripts\python.exe -m evals.compare explorers-off.json explorers-on.json
+.\.venv\Scripts\python.exe -m evals.run --case documentation-lookup --output documentation.json
 ```
 
-The replay exercises the task engine and reports per-model usage. Use the same live lead settings in both arms to measure model quality. In the on arm, `--explorer-model` can select a model from the same provider. The offline documentation case uses a fixture response in place of the network.
+The replay exercises the task engine and reports per-model usage. Use the same lead model and settings in both configurations to compare live results. With `--exploration on`, use `--explorer-model` to select a model from the lead model's provider. The offline documentation case uses a fixture response in place of the network.
 
-### Run the manual smoke test
+## Manual Gemini smoke test
 
-Run this from the Voices checkout after setting up Python and configuring a Gemini model in `.env`.
+Run this from the Voices checkout after setting up Python and configuring a Gemini model in `.env`. The scratch clone starts from the current commit, so commit the app changes you want in the fixture before cloning it.
 
 ```powershell
 $voicesFixture = Join-Path $env:TEMP ("voices-smoke-" + [guid]::NewGuid())
