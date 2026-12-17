@@ -240,19 +240,23 @@ function updateUndoControls(task) {
   syncStatusBar();
 }
 
+function reasoningLevels() {
+  return state.provider === "gemini" ? options?.gemini_thinking_levels?.[state.model] || []
+    : options?.capabilities?.[state.provider]?.[state.model]?.levels || [];
+}
+
 function selectedThinkingLevel() {
-  if (state.provider !== "gemini") return "";
-  const choices = options?.gemini_thinking_levels?.[state.model] || [];
+  const choices = reasoningLevels();
   const saved = sessionStorage.getItem(`voices-thinking-${state.model}`);
   return choices.includes(saved) ? saved : "";
 }
 
 function renderThinkingPicker() {
   const picker = byId("thinkingPicker");
-  picker.hidden = state.provider !== "gemini" || !state.model;
+  picker.hidden = (state.provider !== "gemini" && !reasoningLevels().length) || !state.model;
   if (picker.hidden) return;
 
-  const choices = options?.gemini_thinking_levels?.[state.model] || [];
+  const choices = reasoningLevels();
   const current = selectedThinkingLevel();
   const meter = byId("thinkingMeter");
   const bars = { minimal: 1, low: 1, medium: 2, high: 3 };
@@ -274,7 +278,7 @@ function syncToolbarLabels() {
   byId("voiceLabel").textContent = state.voice ? formatName(state.voice) : "Default";
   byId("voicePickerBtn").classList.toggle("is-active", Boolean(state.voice));
 
-  byId("providerLabel").textContent = state.provider === "gemini" ? "Gemini" : "Ollama";
+  byId("providerLabel").textContent = ({gemini:"Gemini",ollama:"Ollama",openai:"OpenAI",anthropic:"Anthropic",compatible:"Compatible"})[state.provider];
   byId("modelLabel").textContent = state.model || "No model";
   const flexToggle = byId("flexToggle");
   const geminiSelected = state.provider === "gemini" && Boolean(state.model);
@@ -295,7 +299,8 @@ function syncToolbarLabels() {
     ? options?.gemini_configured
       ? "Gemini receives the prompt, relevant chat history, enabled project context, and tool results."
       : "Set GEMINI_API_KEY and VOICES_GEMINI_MODELS on the server, then refresh options."
-    : "Ollama processes this task locally on your computer.";
+    : state.provider === "ollama" ? "Ollama processes this task locally on your computer."
+    : "This endpoint receives messages, enabled context, images and tool results. Check the model before sending.";
 }
 
 function createPopoverItem(title, subtitle, selected, onClick, disabled = false) {
@@ -432,6 +437,8 @@ function renderModelMenu() {
   const groups = [
     { key: "ollama", heading: "Ollama · Local" },
     { key: "gemini", heading: "Gemini · Cloud" },
+    ...[["openai","OpenAI · Cloud"],["anthropic","Anthropic · Cloud"],["compatible","Compatible · Configured endpoint"]]
+      .filter(([key]) => catalog[key]?.length).map(([key,heading]) => ({key,heading})),
   ];
 
   groups.forEach((group, idx) => {
@@ -459,7 +466,10 @@ function renderModelMenu() {
 
     for (const modelName of list) {
       const selected = state.provider === group.key && state.model === modelName;
-      container.append(createPopoverItem(modelName, null, selected, () => {
+      const caps = options?.capabilities?.[group.key]?.[modelName];
+      const detail = caps ? [caps.tools ? "Tools" : "Chat only", caps.images ? "Images" : "Text only",
+        caps.context + " context", caps.fallback && "Fallback " + caps.fallback].filter(Boolean).join(" · ") : null;
+      container.append(createPopoverItem(modelName, detail, selected, () => {
         state.provider = group.key;
         state.model = modelName;
         syncAllMenusAndLabels();
@@ -990,6 +1000,7 @@ function showApproval(action, id) {
   const args = call.args || call.arguments || {};
   pre.textContent = call.name === "run_command" ? args.command
     : call.name === "web_fetch" ? action.fetch_url : JSON.stringify(args, null, 2);
+  if (action.destination) pre.textContent = action.destination.url + "\n" + pre.textContent;
   card.append(header, pre);
 
   if (["run_command","start_process","process_control"].includes(call.name)) {

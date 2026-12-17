@@ -166,7 +166,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run")
     run.add_argument("--project", required=True)
-    run.add_argument("--provider", choices=("ollama", "gemini"), required=True)
+    run.add_argument("--provider", choices=("ollama", "gemini", "openai", "anthropic", "compatible"), required=True)
     run.add_argument("--model", required=True)
     run.add_argument("--mode", choices=("read", "edit"), default="read")
     run.add_argument("--prompt", required=True)

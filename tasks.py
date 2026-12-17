@@ -1,6 +1,7 @@
 """SQLite task state and a worker that can continue from a saved tool boundary."""
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -726,8 +727,8 @@ class Tasks(TurnControl):
         limits = Limits.load(provider, input_limit, output_limit)
         level = data.get("thinking_level")
         if level is not None and supports_thinking is False:
-            raise ValueError("This Gemini model does not support changing its thinking level. Choose Default.")
-        thinking = thinking_value(model, level) if provider == "gemini" and level is not None else limits.thinking
+            raise ValueError("This model does not support changing its thinking level. Choose Default.")
+        thinking = thinking_value(model, level) if provider == "gemini" and level is not None else (level or limits.thinking)
         if data.get("max_total_tokens") is not None:
             limits = replace(limits, total=data["max_total_tokens"])
         remaining = data.get("remaining_seconds", limits.seconds)
@@ -757,6 +758,12 @@ class Tasks(TurnControl):
         profile = data.get("profile", [{"name":"Project check","command":verification}] if verification else [])
         checks = data.setdefault("checks",{})
         available = schemas(mode, exploration=data.get("exploration", False), skills=bool(discover(root))) if root else []
+        if available:
+            from integrations import configuration
+            servers = configuration(self.database.parent,data["project"]).get("servers")
+            available = [spec for spec in available if
+                         (spec["name"] != "web_search" or os.getenv("BRAVE_SEARCH_API_KEY")) and
+                         (spec["name"] != "mcp_read" or servers)]
         if data.get("exploration") and settle(data, self.explorers.list(task)):
             self._persist(task, data)
         if root and not data.get("headless"):
@@ -852,7 +859,25 @@ class Tasks(TurnControl):
                             call.pop("arguments", None)
                         if name in ("run_command","start_process","process_control"):
                             self._prepare_command(data, action)
-                        if name == "browser_check":
+                        if name in ("mcp_read","web_search"):
+                            import integrations
+                            if data.get("headless") or self._command_runner(data)["kind"] != "local":
+                                raise ValueError("External tools require interactive local mode.")
+                            destination = integrations.target(self.database.parent,data["project"],name,args)
+                            if "servers" in destination:
+                                result = destination
+                            else:
+                                if "decision" not in action:
+                                    action["destination"] = destination
+                                    self._wait_for_action(task,data,action,end-time.monotonic(),elapsed())
+                                    return None
+                                if not action["decision"] or action.get("destination") != destination:
+                                    raise ValueError("External action declined or authorization changed.")
+                                action["started"] = True
+                                self._persist(task,data,"tool_started",action)
+                                result = integrations.run(self.database.parent,data["project"],name,args,destination,
+                                                          checkpoint,limits.tool_chars)
+                        elif name == "browser_check":
                             from browser_checks import check_page, local_origin
                             local_origin(args["url"])
                             if data.get("headless") or self._command_runner(data)["kind"] != "local":

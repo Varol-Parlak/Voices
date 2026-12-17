@@ -26,6 +26,8 @@ def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
     usage = data.setdefault("usage", {})
     observed = turn.usage or {}
     usage["reported"] = usage.get("reported", False) or bool(observed)
+    if data["provider"] in ("openai","anthropic","compatible") and not observed:
+        usage["reservation_charge"] = usage.get("reservation_charge",0) + size.tokens + limits.output
     observations = usage.setdefault("observations", {})
     lead = data.setdefault("lead_usage", {})
     lead_observations = lead.setdefault("observations", {})

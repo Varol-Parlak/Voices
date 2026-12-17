@@ -45,7 +45,7 @@ class Limits:
         output = env_int("VOICES_MAX_OUTPUT_TOKENS", 4096 if ollama else 32768)
         if output_limit:
             output = min(output, output_limit)
-        thinking = os.getenv("VOICES_GEMINI_THINKING", "").strip().lower() if not ollama else ""
+        thinking = os.getenv("VOICES_GEMINI_THINKING", "").strip().lower() if provider=="gemini" else ""
         if thinking and thinking not in ("low", "medium", "high"):
             thinking = env_int("VOICES_GEMINI_THINKING", None, -1)
         return cls(env_int("VOICES_MAX_ROUNDS", 100), env_int("VOICES_MAX_SECONDS", 1800),

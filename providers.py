@@ -12,8 +12,7 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
-from skills import PINNED_TEXT_LIMIT, pinned_start
-
+from external_models import ROUTES, routes, capabilities
 from skills import PINNED_TEXT_LIMIT, pinned_start
 
 load_dotenv()
@@ -57,7 +56,7 @@ def model_catalog():
     local = _local_models() or [DEFAULT_MODEL]
     gemini = [name.strip() for name in os.getenv("VOICES_GEMINI_MODELS", "").split(",")
               if name.strip()]
-    return {"ollama": local, "gemini": gemini if os.getenv("GEMINI_API_KEY") else []}
+    return {"ollama": local, "gemini": gemini if os.getenv("GEMINI_API_KEY") else [], **routes()}
 
 
 def request_turn(provider, model, system, messages, tools, emit, checkpoint, max_output, *, flex=False,
@@ -68,6 +67,9 @@ def request_turn(provider, model, system, messages, tools, emit, checkpoint, max
     if provider == "ollama":
         return _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output,
                             num_ctx=num_ctx, seed=seed, request_timeout=request_timeout)
+    if provider in ROUTES:
+        from external_models import request
+        return request(provider,model,system,messages,tools,emit,checkpoint,max_output,thinking,request_timeout)
     raise ValueError("Unknown model provider.")
 
 
@@ -269,7 +271,8 @@ def tool_messages(provider, calls, results):
                 response["id"] = call["id"]
             parts.append({"function_response": response})
         return [{"role": "user", "parts": parts}]
-    return [{"role": "tool", "tool_name": call["name"], "content": json.dumps(result)}
+    return [{"role": "tool", "tool_name": call["name"], "content": json.dumps(result),
+             **({"tool_call_id":call["id"]} if provider in ROUTES else {})}
             for call, result in zip(calls, results, strict=True)]
 
 
@@ -286,6 +289,9 @@ def normalized_usage(data, fields):
 
 
 def model_limits(provider, model):
+    if provider in ROUTES:
+        caps = capabilities(provider, model)
+        return caps["context"], caps["output"], bool(caps["levels"])
     key = os.getenv("GEMINI_API_KEY")
     return _gemini_model_limits(model, key) if provider == "gemini" and key else (None, None, None)
 

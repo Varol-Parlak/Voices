@@ -19,6 +19,7 @@ from local_open import open_local
 from project_paths import owned_worktree
 from project_registry import configured_folders, register_project
 from prompts import build_system_prompt
+from external_models import ROUTES, capabilities
 from providers import model_catalog
 from task_request import prepare_task, voice_options
 from tasks import TERMINAL, Tasks
@@ -124,6 +125,7 @@ def create_app(database=None, *, permissions=None, env_path=None):
     def options():
         models = model_catalog()
         return jsonify(models=models, projects=project_options(), voices=list(voice_options()),
+                       capabilities={p:{m:capabilities(p,m) for m in models[p]} for p in ROUTES if p in models},
                        gemini_configured=bool(os.getenv("GEMINI_API_KEY")), local_open=sys.platform == "win32",
                        gemini_thinking_levels={model: thinking_levels(model) for model in models["gemini"]})
 

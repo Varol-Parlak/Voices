@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 
+from external_models import ROUTES, capabilities
 from gemini_thinking import thinking_levels
 from project_paths import APP_DATA, resolve_path
 from project_registry import get_goal_profile
@@ -49,7 +50,7 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
         raise ValueError("Send task options as an object.")
     provider, model = data.get("provider"), data.get("model")
     providers = ("ollama", "gemini", "scripted") if allow_scripted else ("ollama", "gemini")
-    if provider not in providers or not isinstance(model, str) or not 0 < len(model) < 200:
+    if provider not in (*providers, *ROUTES) or not isinstance(model, str) or not 0 < len(model) < 200:
         raise ValueError("Select a valid provider and model.")
     if provider == "gemini" and not os.getenv("GEMINI_API_KEY"):
         raise ValueError("Set GEMINI_API_KEY in the backend environment.")
@@ -58,7 +59,15 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
         if model not in gemini_models:
             raise ValueError("Select a model configured in VOICES_GEMINI_MODELS.")
     thinking_level = data.get("thinking_level")
-    if thinking_level is not None and (provider != "gemini" or thinking_level not in thinking_levels(model)):
+    if provider in ROUTES:
+        if model not in models().get(provider,[]):
+            raise ValueError("Select a configured model.")
+        caps=capabilities(provider, model)
+        if data.get("project") and not caps["tools"] or data.get("image") and not caps["images"]:
+            raise ValueError("The configured model lacks the required tools or image support.")
+        if thinking_level is not None and thinking_level not in caps["levels"]:
+            raise ValueError("Unsupported reasoning level.")
+    elif thinking_level is not None and (provider != "gemini" or thinking_level not in thinking_levels(model)):
         raise ValueError("Select a thinking level supported by the chosen Gemini model.")
     flex = data.get("flex", False)
     if type(flex) is not bool:
@@ -68,6 +77,8 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
     if type(exploration) is not bool or not isinstance(explorer_model, str) or len(explorer_model) > 199:
         raise ValueError("Select valid explorer options.")
     if exploration and explorer_model:
+        if provider in ROUTES and explorer_model not in models().get(provider,[]):
+            raise ValueError("Select a configured explorer on this provider.")
         if provider == "gemini" and explorer_model not in gemini_models:
             raise ValueError("Select an explorer from the configured Gemini models.")
         if provider == "ollama" and explorer_model.endswith((":cloud", "-cloud")):
