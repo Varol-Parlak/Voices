@@ -332,6 +332,23 @@ function createPopoverItem(title, subtitle, selected, onClick, disabled = false)
   return btn;
 }
 
+function switchProject(project) {
+  if (!viewedTask) return newChat(project);
+  const dialog = byId("switchProject");
+  const current = viewedTask;
+  dialog.returnValue = "cancel";
+  byId("switchTitle").textContent = "New chat · " + (projectName(project) || "General");
+  dialog.onclose = () => {
+    if (current !== viewedTask || !["prompt","empty"].includes(dialog.returnValue)) return;
+    newChat(project);
+    setAttachedFile(null);
+    msgInput.value = dialog.returnValue === "prompt" ? current.prompt : "";
+    autoResizeInput();
+    syncSendStopButton();
+  };
+  dialog.showModal();
+}
+
 function renderProjectMenu() {
   const menu = byId("projectMenu");
   menu.replaceChildren();
@@ -341,7 +358,7 @@ function renderProjectMenu() {
   menu.append(label);
 
   menu.append(createPopoverItem("General chat", "No project folder tools", !state.project, () => {
-    newChat("");
+    switchProject("");
   }));
 
   const entries = Object.entries(options?.projects || {});
@@ -351,7 +368,7 @@ function renderProjectMenu() {
     menu.append(div);
     for (const [path, goal] of entries) {
       menu.append(createPopoverItem(formatName(goal), path, state.project === path, () => {
-        if (path !== state.project) newChat(path);
+        if (path !== state.project || viewedTask && viewedTask.project !== path) switchProject(path);
       }));
     }
   }
@@ -375,7 +392,7 @@ function renderProjectMenu() {
     runner.setAttribute("role", "menuitem");
     runner.removeAttribute("aria-checked");
     menu.append(runner);
-    const explorers = createPopoverItem("Read-only explorers", state.exploration ? "Enabled" : "Off", false,
+    const explorers = createPopoverItem("Delegate work", state.exploration ? "Enabled" : "Off", false,
                                         () => openExplorerSettings());
     explorers.setAttribute("role", "menuitem");
     explorers.removeAttribute("aria-checked");
@@ -574,13 +591,7 @@ async function loadOptions() {
       if (available.length) {
         state.model = available[0];
       } else {
-        const fallback = Object.entries(options.models).find(([, list]) => list.length);
-        if (fallback) {
-          state.provider = fallback[0];
-          state.model = fallback[1][0];
-        } else {
-          state.model = "";
-        }
+        state.model = "";
       }
     }
     syncAllMenusAndLabels();
@@ -1000,6 +1011,7 @@ function showApproval(action, id) {
   const args = call.args || call.arguments || {};
   pre.textContent = call.name === "run_command" ? args.command
     : call.name === "web_fetch" ? action.fetch_url : JSON.stringify(args, null, 2);
+  if (action.preview) pre.textContent = action.preview;
   if (action.destination) pre.textContent = action.destination.url + "\n" + pre.textContent;
   card.append(header, pre);
 
@@ -1256,8 +1268,16 @@ function applyTaskEvent(kind, data, id) {
           }
           await refreshTasks();
           if (task.status === "completed" && taskId === id) {
-            const next = await api("/api/tasks/"+id+"/next");
-            if (taskId === id && next.id && next.id !== id) await openTask(next.id);
+            for (let attempt = 0; attempt < 10 && taskId === id; attempt++) {
+              const next = await api("/api/tasks/"+id+"/next");
+              if (taskId !== id) break;
+              if (next.id && next.id !== id) {
+                await openTask(next.id);
+                break;
+              }
+              if (!next.pending) break;
+              await new Promise(resolve => setTimeout(resolve,200));
+            }
           }
         });
       }
@@ -1677,7 +1697,7 @@ async function send() {
   busy = true;
   syncSendStopButton();
   try {
-    if (file && !state.project) {
+    if (file && !state.project && state.provider === "ollama") {
       const controller = new AbortController();
       uploadAbort = controller;
       syncSendStopButton();
@@ -1743,7 +1763,7 @@ async function send() {
         id: crypto.randomUUID(),
         conversation,
         branch_from: branchFrom, image,
-        prompt: prompt || "Inspect this image in the project.",
+        prompt: prompt || "Inspect this image.",
         provider: state.provider,
         model: state.model,
         flex: state.provider === "gemini" && state.flex,
@@ -2442,13 +2462,104 @@ async function showMemory() {
 }
 byId("openMemory").onclick = () => run(showMemory);
 
+async function showWorkflows(panel) {
+  const jobs = await api("/api/schedules");
+  panel.replaceChildren(element("h2","","Scheduled workflows"));
+  const title = state.project ? projectName(state.project) : "Select a project";
+  panel.append(element("p","",title + " · Local Ollama only · Read and search files · 16,000 tokens per run"));
+  panel.append(element("p","","Runs while Voices is open. Missed intervals resume once on launch. Each run opens a separate chat."));
+  const form = document.createElement("form");
+  const prompt = document.createElement("textarea");
+  prompt.placeholder = "What should Voices check?";
+  prompt.maxLength = 4000;
+  prompt.required = true;
+  prompt.rows = 3;
+  prompt.setAttribute("aria-label","Workflow instructions");
+  const model = document.createElement("select");
+  model.setAttribute("aria-label","Local model");
+  for (const id of options?.models?.ollama || []) model.add(new Option(id,id,false,id===state.model));
+  function numberField(label,initial,max,min) {
+    const input = document.createElement("input");
+    input.type = "number";
+    Object.assign(input,{min,max,value:initial,required:true});
+    input.setAttribute("aria-label",label);
+    return input;
+  }
+  const minutes = numberField("Every (minutes)",60,43200,5);
+  const runs = numberField("Stop after (runs)",3,100,1);
+  const save = element("button","btn-approve","Schedule read-only runs");
+  save.type = "submit";
+  save.disabled = !state.project || !model.value;
+  form.className = "schedule-form";
+  form.append(prompt,model);
+  for (const input of [minutes,runs]) {
+    const label = element("label","",input.getAttribute("aria-label"));
+    label.append(input);
+    form.append(label);
+  }
+  form.append(save);
+  form.onsubmit = event => {
+    event.preventDefault();
+    save.disabled = true;
+    run(async () => {
+      try {
+        await api("/api/schedules",{project:state.project,prompt:prompt.value,model:model.value,
+          minutes:minutes.valueAsNumber,runs:runs.valueAsNumber});
+        await showWorkflows(panel);
+      } finally {save.disabled = false;}
+    });
+  };
+  panel.append(form);
+  for (const job of jobs) {
+    const next = job.state==="active" ? " · Next " + new Date(job.due*1000).toLocaleString() : "";
+    panel.append(element("h3","",projectName(job.project)+" · "+job.state+" · "+job.model),
+      element("p","",job.prompt),element("p","",job.remaining+" runs left"+next));
+    panel.append(actionButton("Reuse","Load in this project",()=>{
+      prompt.value=job.prompt;minutes.value=job.minutes;runs.value=Math.max(1,job.remaining);
+      if ([...model.options].some(item=>item.value===job.model)) model.value=job.model;
+      prompt.focus();
+    }));
+    if (job.outcome && job.outcome!=="unavailable") panel.append(actionButton("Last run · "+job.outcome,
+      "Open latest task",()=>{panel.close();return openTask(job.last);}));
+    if (job.outcome==="unavailable") panel.append(element("span","","Project or model unavailable"));
+    if (job.state==="active") panel.append(actionButton("Stop schedule","Prevent future runs",async()=>{
+      await api("/api/schedules/"+job.id+"/stop",{});await showWorkflows(panel);
+    }));
+  }
+  panel.append(actionButton("Back","Back to jobs",showJobs),actionButton("Close","Close",()=>panel.close()));
+}
+
+async function showDiagnostics(panel) {
+  const report=await api("/api/diagnostics");
+  panel.replaceChildren(element("h2","","Local diagnostics"),element("p","","No prompts, file paths or tool arguments. Estimated USD costs use your configured rates."));
+  const days=document.createElement("select");
+  days.setAttribute("aria-label","Trace retention");
+  for (const d of [0,1,7,14,30]) days.add(new Option(d ? "Keep "+d+(d===1 ? " day" : " days") : "Erase traces and disable",String(d),false,d===report.days));
+  panel.append(days,actionButton("Apply","Apply retention",async()=>{
+    await api("/api/diagnostics",{days:Number(days.value)});
+    await showDiagnostics(panel);
+  }),actionButton("Back","Back to jobs",showJobs),actionButton("Close","Close",()=>panel.close()));
+  panel.append(element("pre","",report.entries.map(t=>[
+    new Date(t.created*1000).toLocaleTimeString(),t.task.slice(0,8),t.kind,t.name,t.outcome,
+    t.ms+" ms",t.tokens && t.tokens+" tok",t.cost!=null && "$"+t.cost.toFixed(5)
+  ].filter(Boolean).join(" · ")).join("\n")||"No traces yet."));
+}
+
 async function showJobs() {
   const panel = byId("jobsPanel");
   const id = conversation;
-  const {active,sessions} = await api("/api/jobs?conversation=" + id);
-  panel.replaceChildren(element("h2","","Active tasks"));
+  const {active,sessions,recent} = await api("/api/jobs?conversation=" + id);
+  panel.replaceChildren(element("h2","","Jobs"),
+    actionButton("Schedules","Scheduled workflows",()=>showWorkflows(panel)),
+    actionButton("Diagnostics","Diagnostics and retention",()=>showDiagnostics(panel)),
+    element("h3","","Active tasks"));
   if (!active.length) panel.append(element("p","","No active tasks."));
   for (const t of active) panel.append(actionButton(t.status + " · " + t.id.slice(0,8),"Open task",()=>{
+    panel.close();
+    return openTask(t.id);
+  }));
+  if (recent.length) panel.append(element("h3","","Recent tasks"));
+  for (const t of recent) panel.append(actionButton(t.status + " · " + t.id.slice(0,8),"Open task",()=>{
     panel.close();
     return openTask(t.id);
   }));

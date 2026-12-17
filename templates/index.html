@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Voices - Personal AI</title>
+  <link rel="icon" href="voices_logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
   <meta name="voices-token" content="{{ launch_token }}">
   <script src="scripts.js" defer></script>
@@ -274,9 +275,10 @@
 <dialog class="command-rules-dialog" id="explorerDialog" aria-labelledby="explorerTitle">
   <form id="explorerForm">
     <div class="command-rules-header">
-      <h2 id="explorerTitle">Read-only explorers</h2>
+      <h2 id="explorerTitle">Delegate work</h2>
       <button class="action-pill-btn" type="button" id="closeExplorerSettings">Close</button>
     </div>
+    <p>Read-only specialists can research, inspect tests and review changes. In edit mode, workers can draft individual files on the main model. You approve each assignment and review each diff before it lands.</p>
     <p><label><input type="checkbox" id="enableExplorers"> Enable for new tasks</label></p>
     <p><label for="explorerModel">Explorer model</label> <select id="explorerModel"></select></p>
     <button class="action-pill-btn" type="submit">Save explorer settings</button>
@@ -419,6 +421,15 @@
 </dialog>
 
 <dialog class="command-rules-dialog" id="memoryPanel" aria-label="Saved context"></dialog>
+<dialog id="switchProject" class="command-rules-dialog" aria-labelledby="switchTitle">
+  <form method="dialog" class="schedule-form">
+    <h2 id="switchTitle">Start a new chat</h2>
+    <p>Choose what to carry over. You can edit the draft before sending.</p>
+    <button value="empty" class="history-action">Start fresh</button>
+    <button value="prompt" class="history-action">Copy last request into draft</button>
+    <button value="cancel" class="history-action">Cancel</button>
+  </form>
+</dialog>
 <dialog id="jobsPanel" class="command-rules-dialog worktree-dialog" aria-label="Jobs"></dialog>
 <template id="emptyChat">
   <div class="welcome-hero">

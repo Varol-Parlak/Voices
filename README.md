@@ -1,8 +1,41 @@
 # Voices
 
-Voices is a local web app for chat and coding tasks. It uses Ollama on your computer by default. You can also select Gemini for model responses.
+Voices is a local web app for chat and coding tasks. It uses Ollama on your computer by default. It also supports Gemini and [optional OpenAI, Anthropic and compatible endpoints](INTEGRATIONS.md).
 
 Voices runs project tools and stores tasks on your computer. When you select Gemini, it sends your prompt, recent history for that project and provider, the selected voice, any enabled project context, and tool results used by that task to Google.
+
+Other configured endpoints receive the corresponding selected task data. Selecting an external model can share project contents, memory notes, screenshots and images with its operator. Keep keys in the private app environment.
+
+## Projects and tasks
+
+- Open **Projects** to expand a folder or start a chat with its **+** button. **Recent** lists conversations across folders. Opening a chat loads ten turns at a time. Rename, pin, archive and restore from the chat controls. To switch projects, start fresh or copy the last request into an editable draft.
+- Git edit conversations keep a private checkout. Follow-up reads see the same edits. Review changes before applying to your main checkout. An old turn is a checkpoint. If Voices detects a conflict, inspect the checkout and refresh the comparison. Archive preserves work. Discard releases a workspace.
+- Use **Steer now** for a correction, **Queue next** for a follow-up, and **Stop** to interrupt. Pending questions and approvals are separate. **Memory** controls explicit personal, project and chat notes. Ordinary history stays within a provider and conversation.
+- Use the project menu to enable **Delegate work**. Research, test inspection and review specialists are read-only. Up to two writers each receive one visible UTF-8 file and instructions. They share the parent budget and draft in private temporary folders. Review each diff separately. The merge refuses a changed base revision. The main agent remains responsible for tests.
+- **Jobs** shows active and recent tasks and chat-owned processes. Local commands run with your account's permissions. Local process input is line-based. Docker sessions support logs and stop. A process whose identity cannot be confirmed after a restart is marked interrupted.
+- **Jobs → Schedules** runs local Ollama workflows with only file listing, reading, glob and grep. Each job has a required interval and run count, a five-minute allowance and a 16,000-token threshold per run. A final model call can overshoot. First execution is after one interval. Missed intervals coalesce on launch. A stopped schedule prevents future runs. Stop an active task separately. Reuse a workflow in the selected project by loading it into the form.
+- **Jobs → Diagnostics** shows recent local timing, budget, approval and verification metadata. Traces default to 14 days. Select the erase option and apply it to remove traces and disable future recording. This does not delete chats, task events or the schedule audit records. Optional VOICES_PRICES in .env maps provider/model to input and output USD rates per million tokens, for example `{"ollama/demo":[0,0]}`. Estimates cover recorded lead calls and exclude discounts and separate worker requests.
+
+### Checks and policy
+
+Put an ordered array in the project's .voices/checks.json, for example
+
+```json
+[
+  {"name":"Lint","command":"python -m ruff check .","paths":["*.py"]},
+  {"name":"Tests","command":"python -m unittest"}
+]
+```
+
+Existing .voices/verify.txt remains supported. Commands still go through runner permissions. Browser checks require a local, approved loopback URL and an installed Edge browser on Windows or Playwright Chromium on other platforms. Code navigation uses Python LSP with a bounded text fallback. Independent patch review sees the first pending diff page.
+
+The private memory/integrations.json file described in [Integrations](INTEGRATIONS.md) also accepts a hooks object under a project entry. For example, `"hooks":{"before":{"deny":["start_process"],"audit":["run_command"]},"after":{"audit":["write_file"]}}`. These declarative hooks can deny a main task tool or record an event. They cannot grant access, execute scripts or sandbox a local command.
+
+### Data and testing
+
+The first migration backs up the old SQLite task database alongside it with the suffix .before-chats-v1. Keep this private. To roll back, close Voices, preserve the current database including any journal files in a separate location, restore that backup as memory/tasks.sqlite3 and use the previous app revision. Newer turns are only in the preserved database. Keep private worktrees until all changes are accounted for.
+
+Run `python -m unittest`, `node --check templates/scripts.js` and `python -m evals.run --output report.json` in the virtual environment. Set VOICES_BROWSER_TEST=1 to include the browser interaction test. Run `python benchmark_startup.py` for disposable first-navigation and reload tests with Ollama unavailable. Those timings exclude native window and server initialization. See [implementation status](IMPLEMENTATION_PLAN.md) for test coverage and remaining limits.
 
 ## Set up
 
@@ -58,7 +91,7 @@ Start with the [offline checks](#check-changes). Use the current checkout or a c
 | --- | --- |
 | Browser and API | [`templates/index.html`](templates/index.html), [`templates/scripts.js`](templates/scripts.js) and [`templates/style.css`](templates/style.css) implement the UI. [`server.py`](server.py) serves it and streams task activity through `/api/tasks/<id>/events`. |
 | Task lifecycle | [`server.py`](server.py) and [`voices_cli.py`](voices_cli.py) share request preparation in [`task_request.py`](task_request.py) and the SQLite-backed task engine in [`tasks.py`](tasks.py). [`task_runtime.py`](task_runtime.py) handles model turns, usage and context compaction. |
-| Models and skills | [`providers.py`](providers.py) handles Ollama and Gemini. [`prompts.py`](prompts.py) builds task prompts. [`skills.py`](skills.py) discovers skills and loads guidance on demand. |
+| Models and skills | [`providers.py`](providers.py) routes Ollama, Gemini and configured external models. [`prompts.py`](prompts.py) builds task prompts. [`skills.py`](skills.py) discovers skills and loads guidance on demand. |
 | Project tools and permissions | [`task_tools.py`](task_tools.py) defines the tools. [`project_paths.py`](project_paths.py) controls file visibility. [`command_policy.py`](command_policy.py) handles approvals, [`command_runners.py`](command_runners.py) runs commands, and [`worktrees.py`](worktrees.py) manages Git checkouts and review. |
 | Project index and verification | [`context.py`](context.py) and [`memory.py`](memory.py) handle indexed context and embeddings. Root-level `test_*.py` files cover individual modules and end-to-end flows. [`evals/cases.py`](evals/cases.py) defines replay fixtures. |
 

@@ -1683,6 +1683,16 @@ textarea#msgInput::placeholder {
   overflow: auto;
 }
 
+#jobsPanel { padding: 20px; overflow-y: auto; max-height: 85vh; }
+#jobsPanel .history-action { margin: 4px 8px 4px 0; padding: 6px 10px; border: 1px solid var(--border); }
+#jobsPanel h3 { margin: 16px 0 6px; font-size: 0.95rem; }
+#jobsPanel p { overflow-wrap: anywhere; margin: 6px 0; font-size: 0.88rem; }
+.schedule-form { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-block: 16px; }
+.schedule-form :is(textarea, select, button) { grid-column: 1/-1; }
+#jobsPanel :is(input,select,textarea) {
+  background: var(--bg); color: inherit; border: 1px solid var(--border); padding: 8px;
+  font: inherit; width: 100%; border-radius: 8px; margin-top: 4px;
+}
 .worktree-dialog pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

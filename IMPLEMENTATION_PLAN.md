@@ -1,6 +1,30 @@
 # Voices implementation plan
 
-**Status** Proposed. The first release pairs a Projects sidebar with reliable follow-up edits. Later releases add capabilities to the same task engine, approval system and local storage.
+**Status, 17 December 2026** All seven phases have local implementations. The original release criteria below remain a checklist for further validation. See [usage and rollback](README.md) and [provider setup](INTEGRATIONS.md).
+
+| Area | Delivered | Limits |
+| --- | --- | --- |
+| Projects | Indexed folder counts, paged chats and transcripts, management, conversation workspaces, branch and review | Reconnect the original directory or register a new folder. Changing project can copy the last request. Old independent checkouts retain their reviews. |
+| Control | Steering, questions, queued turns and restart recovery | A command already dispatched can have side effects. |
+| Processes | Local line input, job logs, tree stop, Docker runner integration | No full terminal emulation. Docker daemon unavailable for a live trial. |
+| Checks | Project stages, approved browser steps, image input, independent review | Browser state lasts one check. Review covers the first pending diff page. |
+| Context | Scoped memory, workspace excerpts, current-file verification, Python LSP | Bounded source snapshots, text fallback for other languages. History is provider-specific. |
+| Providers | Streamed HTTP adapters, declared capabilities, bounded approved search and MCP reads | Simulated HTTP contracts tested. No live cloud credentials used. |
+| Delegation | Read specialists, two isolated file workers, read-only schedules, policy hooks, traces | Desktop or server must be running. Hooks are declarative. Prices are user-supplied estimates. |
+
+### Recorded release checks
+
+The scripted baseline has 17 scenarios. The Edge benchmark covers empty history, 500 chats and a 500-turn chat, including keyboard expansion, search, lazy history and collapsed sidebar requests. The native Windows smoke test used a separate temporary database and measured the window center within one pixel of the display work area. No system reboot was performed. The final hidden WebView run showed the window at 1.51 s and loaded the document at 3.03 s with ten seeded chats and a stubbed watcher. These are synthetic measurements. The final Python suite passed 155 tests with one optional browser test skipped and then passed separately in Edge. JavaScript syntax and all 17 scripted scenarios passed.
+
+| History | Composer first / reload (ms) | Sidebar first / reload (ms) | Transferred first / reload (bytes) |
+| --- | --- | --- | --- |
+| Empty | 1135 / 69 | 1300 / 94 | 324250 / 33717 |
+| 500 chats | 949 / 39 | 1068 / 74 | 324256 / 33723 |
+| 500 turns | 442 / 44 | 578 / 72 | 324254 / 33721 |
+
+These are single observations from Edge with an already running server. Each navigation recorded six resource entries and zero transcript or individual task requests. Timing varies with load and cache state.
+
+Live Ollama trials used the isolated repository-search fixture, two repeats per setting and a 120-second per-task timeout. Llama 3.1 8B at a 12,000-token threshold failed both verifications without tools. Gemma 4 E2B reached the same threshold twice before editing. At 32,000 tokens Gemma passed both independent verifications, using 18,676 and 15,792 tokens in 20.1 and 20.8 seconds. These trials exercised one fixture without manual intervention. They do not establish a general completion rate.
 
 ## What the first release should feel like
 

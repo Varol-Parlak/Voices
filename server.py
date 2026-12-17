@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import sys
 import time
+import workflows
 from collections.abc import Mapping
 from pathlib import Path
 from uuid import UUID
@@ -61,10 +62,12 @@ def create_app(database=None, *, permissions=None, env_path=None):
     @app.get("/api/tasks/<task>/next")
     def next_turn(task):
         with tasks.transaction(write=False) as db:
+            pending = db.execute("""SELECT 1 FROM instructions WHERE conversation=(
+                SELECT conversation FROM tasks WHERE id=?) AND kind='queue' AND state='received'""",(task,)).fetchone()
             row = db.execute("""SELECT latest FROM chats WHERE id=(SELECT conversation FROM tasks WHERE id=?)
                               AND latest IN (SELECT id FROM instructions WHERE kind='queue' AND state='consumed')""",
                              (task,)).fetchone()
-        return jsonify(id=row["latest"] if row else None)
+        return jsonify(id=row["latest"] if row else None, pending=bool(pending))
 
     @app.before_request
     def same_origin():
@@ -215,13 +218,49 @@ def create_app(database=None, *, permissions=None, env_path=None):
 
     app.extensions["voices_processes"] = tasks.processes
 
+    def submit_job(identifier, job):
+        fields = dict(project=job["project"],provider="ollama",model=job["model"],prompt=job["prompt"],mode="read")
+        if job["model"] not in model_catalog()["ollama"]:
+            raise ValueError("The scheduled model is unavailable.")
+        config, system = prepare_task(fields,projects=project_options,models=model_catalog,voices=voice_options)
+        config.update(schedule=job["id"],headless=True,max_total_tokens=16000,remaining_seconds=300)
+        tasks.create(identifier,identifier,config,build_system=system)
+
+    scheduler = workflows.Scheduler(tasks,submit_job)
+    app.extensions["voices_scheduler"] = scheduler
+
+    @app.get("/api/schedules")
+    def list_jobs():
+        return jsonify(scheduler.list())
+
+    @app.post("/api/schedules")
+    def schedule_job():
+        fields = request.get_json()
+        project = selected_project(fields)
+        model = fields.get("model")
+        if model not in model_catalog()["ollama"]:
+            raise ValueError("Select a local Ollama model.")
+        identifier = scheduler.add(project,model,fields.get("prompt"),fields.get("minutes"),fields.get("runs"))
+        return jsonify(id=identifier),201
+
+    @app.post("/api/schedules/<uuid:key>/stop")
+    def stop_schedule(key):
+        scheduler.stop(str(key))
+        return jsonify(stopped=True)
+
+    @app.route("/api/diagnostics",methods=["GET","POST"])
+    def diagnostics():
+        return jsonify(workflows.diagnostics(tasks,request.get_json()["days"] if request.method=="POST" else None))
+
     @app.get("/api/jobs")
     def jobs():
         with tasks.transaction(write=False) as db:
             active = [dict(row) for row in db.execute("""SELECT id, conversation, status FROM tasks
                 WHERE status IN ('running','queued','waiting','question','cancelling')""")]
+            recent = [dict(row) for row in db.execute("""SELECT id,conversation,status FROM tasks
+                WHERE status IN ('completed','failed','cancelled','interrupted') ORDER BY updated DESC LIMIT 10""")]
         chat = str(UUID(request.args.get("conversation","")))
-        return jsonify(active=active, sessions=tasks.processes.list(chat))
+        return jsonify(active=active, recent=recent, sessions=tasks.processes.list(chat))
 
     @app.get("/api/jobs/<uuid:chat>/<identifier>")
     def poll_process(chat,identifier):
@@ -400,4 +439,6 @@ if __name__ == "__main__":
     from context import start_background_watcher
 
     start_background_watcher()
-    create_app().run(host="127.0.0.1", port=5500, debug=False)
+    application = create_app()
+    application.extensions["voices_scheduler"].start()
+    application.run(host="127.0.0.1", port=5500, debug=False)

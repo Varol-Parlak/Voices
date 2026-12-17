@@ -81,6 +81,16 @@ class TurnControl:
             self._save(db,task,data)
         return True
 
+    def recover_queued(self):
+        """Recover a crash between a completed turn and creation of its next queued task."""
+        with self.transaction(write=False) as db:
+            rows = db.execute("""SELECT DISTINCT c.latest FROM instructions i
+                JOIN chats c ON c.id=i.conversation JOIN tasks t ON t.id=c.latest
+                WHERE i.kind='queue' AND i.state='received' AND t.status='completed'
+                AND c.archived=0""").fetchall()
+        for row in rows:
+            self._next_queued(row["latest"])
+
     def _next_queued(self, task):
         with self.transaction(write=False) as db:
             current = self._row(db, task)

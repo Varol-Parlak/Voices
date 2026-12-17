@@ -300,7 +300,7 @@ def lexical_score(document: str, query: str) -> float:
     return score
 
 
-def get_relevant_chunks(folders: list, query: str, *, top_k: int = TOP_K_CHUNKS) -> str:
+def get_relevant_chunks(folders: list, query: str, *, top_k: int = TOP_K_CHUNKS, verify_current=False) -> str:
     col = _get_project_col()
     folder_strings = [str(Path(f).resolve()) for f in folders]
     
@@ -339,6 +339,7 @@ def get_relevant_chunks(folders: list, query: str, *, top_k: int = TOP_K_CHUNKS)
         visible_files.update((folder, str(file)) for file in candidates.values() if indexable(file))
     
     scored_candidates = []
+    verified = {}
     
     for idx, doc in enumerate(documents):
         if idx >= len(metadatas):
@@ -346,6 +347,21 @@ def get_relevant_chunks(folders: list, query: str, *, top_k: int = TOP_K_CHUNKS)
         metadata = metadatas[idx]
         if (metadata.get("folder"), metadata.get("file")) not in visible_files:
             continue
+        if verify_current:
+            from scoped_memory import SECRET
+            source = Path(metadata["file"])
+            if source not in verified:
+                try:
+                    if source.stat().st_size > 5 * 1024 * 1024:
+                        continue
+                    chunks = chunk_python_file(source) if source.suffix.lower() == ".py" else chunk_non_python_file(source)
+                    relative = source.relative_to(metadata["folder"]).as_posix()
+                    verified[source] = {f"# [{relative} lines {start}-{end}]\n{text}"
+                                        for text,start,end in chunks if not SECRET.search(text)}
+                except (ValueError, OSError):
+                    verified[source] = set()
+            if doc not in verified[source]:
+                continue
         distance = distances[idx] if idx < len(distances) else DISTANCE_THRESHOLD
         
         # Calculate semantic similarity

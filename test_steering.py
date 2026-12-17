@@ -38,6 +38,21 @@ class SteeringTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/tasks/"+queued["id"]).json["status"],"completed")
             self.assertEqual(model.call_count,3)
 
+    def test_queue_recovered_once_after_completion(self):
+        with patch("tasks.request_turn", side_effect=[tool("ask_user",question="Which?"),answer(),answer()]) as model:
+            task = self.create()
+            queued = dict(id=str(uuid4()),kind="queue",text="Follow up")
+            self.client.post(self.url+"/instructions",json=queued)
+            with patch("tasks.Tasks._next_queued"):
+                reply = dict(id=str(uuid4()),kind="answer",text="Yes",action=task["question"]["id"])
+                self.client.post(self.url+"/instructions",json=reply)
+            self.start()
+            store = self.client.application.extensions["voices_scheduler"].tasks
+            store.recover_queued()
+            store.recover_queued()
+            self.assertEqual(store.get(queued["id"])["status"],"completed")
+            self.assertEqual(model.call_count,3)
+
     def test_steer_retires_approval(self):
         with patch("tasks.request_turn",side_effect=[tool("run_command",command="echo old"),answer()]) as model:
             task = self.create()

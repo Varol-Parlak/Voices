@@ -12,6 +12,7 @@ from pathlib import Path
 
 from process_sessions import Processes, SCHEMA as PROCESS_SCHEMA
 import scoped_memory
+import workflows
 from turn_control import CONTROL_SCHEMA, TurnControl
 from conversation_store import Conversations, SCHEMA, backup_legacy, chat_for_write
 from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule
@@ -86,7 +87,7 @@ class Tasks(TurnControl):
                 );
                 CREATE INDEX IF NOT EXISTS task_explorers_parent ON task_explorers(parent);
             """)
-            db.executescript(SCHEMA + CONTROL_SCHEMA + PROCESS_SCHEMA + scoped_memory.SCHEMA)
+            db.executescript(SCHEMA + CONTROL_SCHEMA + PROCESS_SCHEMA + scoped_memory.SCHEMA + workflows.SCHEMA)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
                 self._status(db, row["id"], "interrupted")
         self.worktrees = Worktrees(worktree_home or self.database.parent / "worktrees", self.transaction)
@@ -359,6 +360,10 @@ class Tasks(TurnControl):
                         or any(saved.get(key) != config.get(key) for key in keys)):
                     raise ValueError("This task ID already belongs to another request.")
                 return summary
+            if config.get("schedule") and not db.execute(
+                "SELECT 1 FROM schedules WHERE id=? AND pending=? AND state='active'",
+                (config["schedule"], task)).fetchone():
+                raise ValueError("Schedule was stopped.")
             # Legacy in-process callers may reuse an ID across read-only roots.
             # Fork before looking up context so no workspace or notes cross roots.
             if build_system is None and config["mode"] == "read" and db.execute(
@@ -430,6 +435,7 @@ class Tasks(TurnControl):
             self._save(db, task, data)
             self._event(db, task, "decision", {"id": action, "approved": approved})
             self._status(db, task, "queued")
+        workflows.trace(self,task,"approval",call["name"],outcome="approved" if approved else "declined")
         self._launch(task)
 
     def cancel(self, task):
@@ -505,9 +511,10 @@ class Tasks(TurnControl):
                 self._persist(task, data, "undo", {"path": relative})
             return {"restored": restored}
 
-    def _execute_file(self, data, root, mode, name, args, decision, emit, checkpoint, output_limit, reads):
+    def _execute_file(self, data, root, mode, name, args, decision, emit, checkpoint, output_limit, reads, *, expected_revision=...):
         with self.file_lock:
-            result = execute(root, mode, name, args, decision, emit, checkpoint, output_limit, reads=reads)
+            result = execute(root, mode, name, args, decision, emit, checkpoint, output_limit, reads=reads,
+                             expected_revision=expected_revision)
             change = result.pop("_undo")
             relative = result["changed"]
             before, after = change["before_revision"], change["after_revision"]
@@ -764,6 +771,8 @@ class Tasks(TurnControl):
             available = [spec for spec in available if
                          (spec["name"] != "web_search" or os.getenv("BRAVE_SEARCH_API_KEY")) and
                          (spec["name"] != "mcp_read" or servers)]
+        if data.get("schedule"):
+            available = [spec for spec in available if spec["name"] in workflows.READ_TOOLS]
         if data.get("exploration") and settle(data, self.explorers.list(task)):
             self._persist(task, data)
         if root and not data.get("headless"):
@@ -785,19 +794,17 @@ class Tasks(TurnControl):
             if data["workspace_context"]:
                 data.setdefault("context_sources",[]).append({"source":"current checkout",
                               "tokens":round(len(data["workspace_context"])/3.5)})
-        if root and execution is None and data.get("use_context") and not data.get("context_loaded"):
+        if root and execution is None and data.get("use_context"):
             from context import get_relevant_chunks
-
+            data.pop("workspace_context", None)
             try:
-                excerpts = get_relevant_chunks([str(root)], data["prompt"])
+                excerpts = get_relevant_chunks([str(root)], data["prompt"], verify_current=True)
                 if excerpts:
-                    data["system"] += (
-                        "\n\nIndexed excerpts (search hints). Verify relevant code in the current file "
-                        "before relying on an excerpt to diagnose a bug or make a change.\n" + excerpts
-                    )
+                    data["workspace_context"] = excerpts
+                    data.setdefault("context_sources",[]).append({"source":"verified project index",
+                                                                   "tokens":round(len(excerpts)/3.5)})
             except Exception:
                 emit("notice", {"message": "Project retrieval is unavailable. File tools can still inspect the project."})
-            data["context_loaded"] = True
             self._persist(task, data)
         if data.get("context_sources"):
             emit("context_sources",{"sources":data["context_sources"]})
@@ -814,11 +821,18 @@ class Tasks(TurnControl):
                 from browser_checks import with_image
                 messages = with_image(provider, messages, data.pop("next_image"))
             try:
-                return (self.model_request or request_turn)(
+                turn = (self.model_request or request_turn)(
                     provider, model, system, messages, tools, callback,
                     check_cancelled if flex else checkpoint, limits.output,
                     **({"flex": True} if flex else {}), **kwargs,
                 )
+                outcome = "truncated" if turn.truncated else ("retry" if data.get("output_retries") else "ok")
+                workflows.trace(self,task,"compaction" if system == SUMMARY_SYSTEM else "model",
+                                provider,started,outcome,turn.usage,provider+"/"+model)
+                return turn
+            except Exception:
+                workflows.trace(self,task,"model",provider,started,"interrupted")
+                raise
             finally:
                 if flex:
                     end += time.monotonic() - started
@@ -843,6 +857,7 @@ class Tasks(TurnControl):
                 call = action["call"]
                 name = call["name"]
                 args = call.get("args", call.get("arguments"))
+                tool_started = time.monotonic()
                 if action.get("started"):
                     if name in FILE_MUTATIONS:
                         data["undo_uncertain"] = True
@@ -854,12 +869,46 @@ class Tasks(TurnControl):
                             raise ValueError("Tools require a selected project.")
                         encoded_args = isinstance(args, str)
                         args = validate(root, mode, name, args)
+                        if data.get("schedule") and name not in workflows.READ_TOOLS:
+                            raise ValueError("Scheduled workflows permit only file reads and searches.")
+                        workflows.hooks(self,task,data["project"],name,"before")
                         if encoded_args:
                             call["args"] = args
                             call.pop("arguments", None)
                         if name in ("run_command","start_process","process_control"):
                             self._prepare_command(data, action)
-                        if name in ("mcp_read","web_search"):
+                        if name in ("delegate_edits","apply_proposal"):
+                            import writing_workers as writers
+                            if data.get("headless") or not data.get("exploration"):
+                                raise ValueError("Enable delegation in an interactive edit task.")
+                            if name == "delegate_edits":
+                                inputs = writers.prepare(root,args["workers"],checkpoint,data)
+                            else:
+                                proposal = data.get("proposals",{}).get(args["proposal"])
+                                if not proposal:
+                                    raise ValueError("No outstanding proposal with this ID.")
+                                action["preview"] = proposal["preview"]
+                                workflows.hooks(self,task,data["project"],"write_file","before")
+                            if "decision" not in action:
+                                self._wait_for_action(task,data,action,end-time.monotonic(),elapsed())
+                                return None
+                            if not action["decision"]:
+                                if name == "apply_proposal":
+                                    data["proposals"].pop(args["proposal"])
+                                raise ValueError("Delegation or merge declined.")
+                            action["started"] = True
+                            self._persist(task,data,"tool_started",action)
+                            if name == "delegate_edits":
+                                result = writers.delegate(inputs,data,limits,checkpoint,self.model_request or request_turn,
+                                                          lambda:self._persist(task,data))
+                            else:
+                                change = writers.verify(root,proposal,checkpoint)
+                                reads = {proposal["path"]:proposal["revision"]}
+                                result = self._execute_file(data,root,mode,"write_file",change,True,emit,checkpoint,
+                                    limits.tool_chars,reads,expected_revision=proposal["revision"])
+                                data["reads"].update(reads)
+                                data["proposals"].pop(args["proposal"])
+                        elif name in ("mcp_read","web_search"):
                             import integrations
                             if data.get("headless") or self._command_runner(data)["kind"] != "local":
                                 raise ValueError("External tools require interactive local mode.")
@@ -960,6 +1009,14 @@ class Tasks(TurnControl):
                                                      emit, checkpoint, limits.tool_chars, reads=data["reads"])
                     except (ValueError, OSError) as exc:
                         result = {"error": str(exc)}
+                if name in SPECS:
+                    failed_tool = "error" in result or bool(result.get("exit_code")) or result.get("passed") is False
+                    workflows.trace(self,task,"verification" if action.get("verification") else "tool",
+                                    name,tool_started,"failed" if failed_tool else "ok")
+                    try:
+                        workflows.hooks(self,task,data["project"],name,"after")
+                    except (OSError,ValueError,AttributeError):
+                        emit("notice",{"message":"The post-tool audit configuration could not be read."})
                 command_ran = name in ("run_command","start_process") and action.get("started")
                 if name == "browser_check":
                     checks["Browser"] = "passed" if result.get("passed") else "failed"
@@ -1054,8 +1111,11 @@ class Tasks(TurnControl):
                 self._persist(task,data)
             if data["round"] - data.get("run_round_start", 0) >= limits.rounds:
                 raise LimitReached("Task tool round limit reached.")
+            previously_cleared = data.get("cleared_upto",0)
             turn, answer = model_output(data, limits, available, invoke, emit,
                                         lambda: self._persist(task, data), elapsed)
+            if data.get("cleared_upto",0) > previously_cleared:
+                workflows.trace(self,task,"context","old results",outcome="trimmed")
             data["elapsed"] = elapsed()
             data["messages"].append(turn.message)
             data["round"] += 1

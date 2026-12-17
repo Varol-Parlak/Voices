@@ -26,6 +26,22 @@ class IntelligenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             navigate(self.root,dict(args,path=".env"),lambda:None)
 
+    def test_verify_index_against_live_file(self):
+        from unittest.mock import patch, MagicMock
+        from context import get_relevant_chunks,chunk_python_file
+        path=self.root/"source.py"
+        path.write_text("def first_symbol():\n    return 1\n")
+        text,start,end=chunk_python_file(path)[0]
+        doc=f"# [source.py lines {start}-{end}]\n{text}"
+        index=MagicMock()
+        index.count.return_value=1
+        index.query.return_value=dict(documents=[[doc]],distances=[[0.1]],
+                metadatas=[[dict(folder=str(self.root),file=str(path))]])
+        with patch("context._get_project_col",return_value=index):
+            self.assertEqual(get_relevant_chunks([self.root],"first_symbol",verify_current=True),doc)
+            path.write_text("def second_symbol():\n    return 1\n")
+            self.assertEqual(get_relevant_chunks([self.root],"first_symbol",verify_current=True),"")
+
     def test_memory_scope_and_corrections(self):
         store = Tasks(self.root / "tasks.db")
         chat, other = str(uuid4()), str(uuid4())

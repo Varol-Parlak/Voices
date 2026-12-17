@@ -106,6 +106,7 @@ def run_desktop():
         with ExitStack() as cleanup:
             app = create_app()
             cleanup.callback(app.extensions["voices_processes"].stop)
+            cleanup.callback(app.extensions["voices_scheduler"].start())
             url = cleanup.enter_context(serve_locally(app))
             window = webview.create_window("Voices", url, width=1200, height=700, min_size=(900, 600))
             window.events.before_show += center_window

@@ -72,7 +72,10 @@ class Explorers:
             for action in fresh:
                 call = action["call"]
                 args = call.get("args", call.get("arguments", {}))
-                question = args["instructions"]
+                role = args.get("mode","explore")
+                brief = {"review":"Review for regressions and risks. Cite exact files, lines and severity. ",
+                         "test":"Inspect the tests and identify uncovered cases. Do not claim to have run commands. "}
+                question = brief.get(role,"") + args["instructions"]
                 status = "running" if budget >= MIN_BUDGET else "skipped"
                 result = {} if status == "running" else {"error": "Insufficient parent budget for this exploration."}
                 db.execute(
