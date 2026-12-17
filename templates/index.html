@@ -49,6 +49,16 @@
       </button>
     </div>
 
+    <div class="history-tabs">
+      <button id="tabProjects" type="button">Projects</button>
+      <button id="tabRecent" type="button">Recent</button>
+    </div>
+    <div class="folder-row">
+      <button type="button" id="sidebarAddProject" class="history-action">+ Add project</button>
+      <button type="button" id="showArchive" class="history-action">Archived</button>
+    </div>
+    <button type="button" id="searchScope" class="history-action" hidden></button>
+    <dialog id="manageChat" class="command-rules-dialog"></dialog>
     <nav class="history-list" id="savedTasks" aria-label="Conversation history"></nav>
   </aside>
 
@@ -364,6 +374,11 @@
     <h2 id="reviewTitle">Task worktree</h2>
     <button class="action-pill-btn" type="submit">Close</button>
   </form>
+  <select id="reviewScope" aria-label="Compare changes">
+    <option value="pending">Unapplied changes</option><option value="turn">This turn</option>
+    <option value="all">Whole conversation</option>
+  </select>
+  <button class="action-pill-btn" id="branchChat" type="button">Branch from checkpoint</button>
   <p id="reviewMessage" role="status"></p>
   <pre id="reviewDetails"></pre>
   <div id="reviewFiles"></div>

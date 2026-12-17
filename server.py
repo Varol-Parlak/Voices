@@ -136,6 +136,15 @@ def create_app(database=None, *, permissions=None, env_path=None):
             open_local(project, *args)
         return jsonify(ok=True)
 
+    @app.get("/api/projects")
+    def projects():
+        return jsonify(tasks.chats.projects(project_options(), request.args.get("archived") == "1"))
+
+    @app.patch("/api/conversations/<uuid:conversation>")
+    def edit_chat(conversation):
+        tasks.chats.update(str(conversation), request.get_json())
+        return jsonify(ok=True)
+
     @app.post("/api/projects")
     def add_project():
         data = request.get_json()
@@ -150,11 +159,15 @@ def create_app(database=None, *, permissions=None, env_path=None):
     @app.get("/api/conversations")
     def conversations():
         query = request.args.get("q", "").strip()
+        if any(name in request.args for name in ("project", "cursor", "archived", "sidebar")):
+            return jsonify(tasks.chats.page(request.args, project_options() if query else {}))
         return jsonify(tasks.conversations(int(request.args.get("offset", "0")), query,
                                            project_options() if query else None))
 
     @app.get("/api/conversations/<uuid:conversation>/turns")
     def conversation_turns(conversation):
+        if "transcript" in request.args:
+            return jsonify(tasks.chats.transcript(str(conversation), request.args.get("before")))
         return jsonify(tasks.conversation_turns(str(conversation)))
 
     @app.get("/api/tasks")
@@ -170,6 +183,8 @@ def create_app(database=None, *, permissions=None, env_path=None):
         conversation = str(UUID(str(data.get("conversation", ""))))
         config, system = prepare_task(data, projects=project_options, models=model_catalog,
                                       voices=voice_options, build_prompt=build_system_prompt)
+        if data.get("branch_from"):
+            config["branch_from"] = str(UUID(str(data["branch_from"])))
         return jsonify(tasks.create(task, conversation, config, build_system=system)), 202
 
     @app.get("/api/permissions")
@@ -240,7 +255,7 @@ def create_app(database=None, *, permissions=None, env_path=None):
 
     @app.get("/api/tasks/<task>/review")
     def review(task):
-        return jsonify(tasks.review(task, int(request.args.get("page", "0"))))
+        return jsonify(tasks.review(task, int(request.args.get("page", "0")), request.args.get("scope")))
 
     @app.post("/api/tasks/<task>/review")
     def review_decision(task):

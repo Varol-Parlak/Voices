@@ -115,6 +115,35 @@ class Worktrees:
                 "branch": f"voices/task-{UUID(task).hex}", "origin_branch": self.origin_branch(origin),
                 "state": "creating", "message": "Creating the task worktree."}
 
+    def next_turn(self, task, project, previous, db, branch_from=None):
+        if branch_from:
+            source = self.get(branch_from, db)
+            if (previous or not source or not source["tip"] or
+                    Path(source["origin"]) / source["folder"] != Path(project)):
+                raise ReviewError("Choose a checkpoint from this project in a fresh chat.")
+            new = self.describe(task, project)
+            if not new or new["common"] != source["common"]:
+                raise ReviewError("The repository has changed.")
+            new.update(start_tip=source["tip"], turn_base=source["tip"],
+                       base=source["base"], initial_base=source.get("initial_base", source["base"]))
+            return new
+        if not previous:
+            return self.describe(task, project)
+        if previous["state"] not in {"ready", "empty", "kept", "applied"} or not previous["tip"]:
+            raise ReviewError("Finish or review this workspace before starting another edit.")
+        origin = self.ensure_origin(previous)
+        if origin / previous["folder"] != Path(project):
+            raise ReviewError("The workspace root changed.")
+        self.pinned_checkout(previous, origin, previous["tip"])
+        base = previous["tip"] if previous["state"] == "applied" else previous["base"]
+        new = {k: previous[k] for k in ("common","origin","folder","branch","origin_branch")}
+        new.update(task=task, owner=previous.get("owner", previous["task"]), base=base,
+                   initial_base=previous.get("initial_base", previous["base"]), turn_base=previous["tip"],
+                   state="open", tip=None, kept=previous.get("kept", False), message="Continuing this chat's workspace.")
+        previous.update(state="historical", message="Earlier checkpoint. Review the latest turn to apply changes.")
+        self.save(previous, db)
+        return new
+
     def safe_home(self):
         if self.home.resolve() != self.home:
             raise ReviewError("The private worktree directory moved.")
@@ -123,7 +152,7 @@ class Worktrees:
             raise ReviewError("The private worktree directory moved.")
 
     def checkout(self, review):
-        return self.home / UUID(review["task"]).hex
+        return self.home / UUID(review.get("owner", review["task"])).hex
 
     def ensure_origin(self, review):
         origin = Path(review["origin"])
@@ -210,7 +239,7 @@ class Worktrees:
                     raise ReviewError("A partial worktree creation needs manual review.")
                 self.safe_home()
                 self.command(origin, "worktree", "add", "--no-track", "-b", review["branch"], str(path),
-                             review["base"], write=True, checkpoint=checkpoint)
+                             review.get("start_tip", review["base"]), write=True, checkpoint=checkpoint)
             path = self.validate_checkout(review, origin)
             execution = path / review["folder"]
             if not execution.is_dir() or execution.resolve() != execution:
@@ -331,7 +360,8 @@ class Worktrees:
             return result
 
         with self.lock(review) as origin:
-            checkout = self.pinned_checkout(review, origin, review["tip"])
+            historical = review["state"] == "historical"
+            checkout = self.validate_checkout(review, origin) if historical else self.pinned_checkout(review, origin, review["tip"])
             result["has_worktree"] = True
             base, tip = review["base"], review["tip"]
             result["files"] = self.changes(review, checkout, tip)
@@ -345,7 +375,7 @@ class Worktrees:
             result.update(patch=patch[start:stop], next_page=page + 1 if len(patch) > stop else None,
                           truncated=len(raw) >= PATCH_LIMIT,
                           origin_head=self.rev(origin), origin_branch=self.origin_branch(origin))
-            result["can_apply"] = (review["state"] in {"ready", "kept"} and result["origin_branch"] is not None
+            result["can_apply"] = (not review.get("snapshot") and review["state"] in {"ready", "kept"} and result["origin_branch"] is not None
                                    and result["origin_branch"] == review["origin_branch"] and bool(result["files"])
                                    and not result["truncated"] and not result["binary"])
             return result
@@ -501,6 +531,8 @@ class Worktrees:
     def disposition(self, review, task_status, action, tip, confirmed=False, *, cleanup=None):
         with self.lock(review) as origin:
             review = self.get(review["task"])
+            if review["state"] == "historical":
+                raise ReviewError("Only the current workspace can be changed.")
             if task_status() in ACTIVE:
                 raise ReviewError("Stop or finish the task before changing its worktree.")
             if cleanup and (task_status() not in {"completed", "failed"} or review.get("kept")
@@ -555,7 +587,7 @@ class Worktrees:
             reviews = [json.loads(row["data"]) for row in db.execute("SELECT data FROM task_reviews")]
         for review in reviews:
             state = review["state"]
-            if state in {"discarded", "attention"}:
+            if state in {"discarded", "attention", "historical"}:
                 continue
             try:
                 with self.lock(review) as origin:
@@ -588,8 +620,11 @@ class Worktrees:
     def cleanup_preview(self, days):
         threshold = time.time() - days * 86400
         with self.transaction(write=False) as db:
-            entries = db.execute("SELECT status, task_reviews.data FROM task_reviews JOIN tasks "
-                                 "ON tasks.id = task_reviews.task").fetchall()
+            entries = db.execute("""SELECT status, task_reviews.data FROM task_reviews JOIN tasks
+                ON tasks.id=task_reviews.task WHERE NOT EXISTS (
+                    SELECT 1 FROM tasks current WHERE current.conversation=tasks.conversation
+                    AND current.status IN ('running','queued','waiting','question','cancelling','interrupted'))
+                """).fetchall()
         candidates = []
         for row in entries:
             review = json.loads(row["data"])

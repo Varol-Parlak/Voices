@@ -55,14 +55,13 @@ let busy = false;
 let currentStatus = "";
 let flexWaitMessage = "";
 let conversations = null;
-let moreHistory = false;
 let historyRequest = 0;
 let searchTimer;
 let searchQuery = "";
 let attachedFile = null;
 let attachmentUrl = null;
 let uploadAbort = null;
-const expandedConvs = new Map();
+
 
 const state = {
   provider: "ollama",
@@ -335,9 +334,7 @@ function renderProjectMenu() {
   menu.append(label);
 
   menu.append(createPopoverItem("General chat", "No project folder tools", !state.project, () => {
-    state.project = "";
-    if (state.mode === "edit") state.mode = "read";
-    syncAllMenusAndLabels();
+    newChat("");
   }));
 
   const entries = Object.entries(options?.projects || {});
@@ -347,8 +344,7 @@ function renderProjectMenu() {
     menu.append(div);
     for (const [path, goal] of entries) {
       menu.append(createPopoverItem(formatName(goal), path, state.project === path, () => {
-        state.project = path;
-        syncAllMenusAndLabels();
+        if (path !== state.project) newChat(path);
       }));
     }
   }
@@ -1217,7 +1213,6 @@ function applyTaskEvent(kind, data, id) {
             if (terminal.has(task.status)) sessionStorage.removeItem("voices-task");
             updateUndoControls(task);
           }
-          expandedConvs.delete(task.conversation);
           await refreshTasks();
         });
       }
@@ -1284,7 +1279,8 @@ function selectTaskOptions(task) {
   state.explorerProvider = task.provider;
 }
 
-async function openTask(id, submitted = null) {
+async function openTask(id, submitted = null, activityOnly = false) {
+  branchFrom = null;
   source?.close();
   source = null;
   taskId = id;
@@ -1312,6 +1308,7 @@ async function openTask(id, submitted = null) {
   updateUndoControls(task);
   renderTasks();
 
+  if (!activityOnly) run(() => previousTurns(task, null, true));
   const feed = new EventSource(`/api/tasks/${id}/events`);
   source = feed;
   feed.onmessage = event => { if (source === feed) handleEvent(event, id); };
@@ -1336,165 +1333,141 @@ function getBucketLabel(ts) {
   return "Older";
 }
 
-function renderTasks() {
-  if (!conversations) return;
-  const container = byId("savedTasks");
-  container.replaceChildren();
+let historyTab = localStorage.getItem("history-tab");
+const foldersOpen = new Set(JSON.parse(localStorage.getItem("folders-open") || "[]"));
+let projectGroups = [];
+let archived = false;
+let branchFrom = null;
+let filterFolder = "";
 
-  const buckets = new Map();
-  for (const conv of conversations) {
-    const bucket = getBucketLabel(conv.updated);
-    if (!buckets.has(bucket)) buckets.set(bucket, []);
-    buckets.get(bucket).push(conv);
-  }
-
-  if (!buckets.size) {
-    const empty = document.createElement("div");
-    empty.className = "history-empty";
-    empty.textContent = searchQuery.trim() ? "No matching conversations." : "No conversations yet.";
-    container.append(empty);
-    return;
-  }
-
-  for (const [bucketName, convs] of buckets.entries()) {
-    const groupEl = document.createElement("div");
-    groupEl.className = "history-group";
-
-    const heading = document.createElement("div");
-    heading.className = "history-group-title";
-    heading.textContent = bucketName;
-    groupEl.append(heading);
-
-    for (const conv of convs) {
-      const convId = conv.conversation;
-      const isCurrentConv = convId === conversation;
-      const multi = conv.turns > 1;
-      const isExpanded = expandedConvs.has(convId);
-
-      const item = document.createElement("div");
-      item.className = "conv-item";
-
-      const rowWrap = document.createElement("div");
-      rowWrap.className = "conv-row-wrap";
-      if (isCurrentConv) rowWrap.classList.add("is-active");
-
-      const rowBtn = document.createElement("button");
-      rowBtn.type = "button";
-      rowBtn.className = "conv-row";
-
-      const titleLine = document.createElement("div");
-      titleLine.className = "conv-title-line";
-      const dot = document.createElement("span");
-      dot.className = `status-dot ${conv.status}`;
-      dot.title = statusLabel[conv.status] || conv.status;
-
-      const title = document.createElement("span");
-      title.className = "conv-title";
-      title.textContent = conv.title.split("\n")[0] || "Conversation";
-      titleLine.append(dot, title);
-
-      const meta = document.createElement("div");
-      meta.className = "conv-meta";
-      if (conv.project) {
-        const proj = document.createElement("span");
-        proj.className = "conv-project-pill";
-        proj.textContent = projectName(conv.project);
-        meta.append(proj);
-      }
-      const timeSpan = document.createElement("span");
-      timeSpan.textContent = relativeTime(conv.updated);
-      meta.append(timeSpan);
-
-      rowBtn.append(titleLine, meta);
-      rowBtn.addEventListener("click", () => {
-        closeMobileSidebar();
-        run(() => openTask(conv.id));
-        if (multi && !expandedConvs.has(convId)) run(() => expandConversation(convId));
-      });
-      rowWrap.append(rowBtn);
-
-      let turnsContainer = null;
-      if (multi) {
-        const toggleBtn = document.createElement("button");
-        toggleBtn.type = "button";
-        toggleBtn.className = "conv-turns-toggle";
-        toggleBtn.setAttribute("aria-expanded", String(isExpanded));
-        toggleBtn.title = "Toggle conversation turns";
-        const count = document.createElement("span");
-        count.textContent = String(conv.turns);
-        const arrow = createSvg("svg", {
-          width: "11",
-          height: "11",
-          viewBox: "0 0 24 24",
-          fill: "none",
-          stroke: "currentColor",
-          "stroke-width": "2.2",
-          "stroke-linecap": "round",
-          "stroke-linejoin": "round",
-          "aria-hidden": "true",
-        }, [createSvg("path", { d: "m6 9 6 6 6-6" })]);
-        toggleBtn.append(count, arrow);
-
-        turnsContainer = document.createElement("div");
-        turnsContainer.className = "conv-turns";
-        turnsContainer.hidden = !isExpanded;
-
-        for (const t of expandedConvs.get(convId) || []) {
-          const tBtn = document.createElement("button");
-          tBtn.type = "button";
-          tBtn.className = "turn-row";
-          if (t.id === taskId) tBtn.classList.add("is-active");
-
-          const tDot = document.createElement("span");
-          tDot.className = `status-dot ${t.status}`;
-          const tPrompt = document.createElement("span");
-          tPrompt.className = "turn-prompt";
-          tPrompt.textContent = t.prompt.split("\n")[0].slice(0, 60);
-          tBtn.append(tDot, tPrompt);
-          tBtn.addEventListener("click", () => {
-            closeMobileSidebar();
-            run(() => openTask(t.id));
-          });
-          turnsContainer.append(tBtn);
-        }
-
-        toggleBtn.addEventListener("click", event => {
-          event.stopPropagation();
-          if (expandedConvs.delete(convId)) renderTasks();
-          else run(() => expandConversation(convId));
-        });
-
-        rowWrap.append(toggleBtn);
-      }
-
-      item.append(rowWrap);
-      if (turnsContainer) item.append(turnsContainer);
-      groupEl.append(item);
-    }
-
-    container.append(groupEl);
-  }
-
-  if (moreHistory) {
-    const more = document.createElement("button");
-    more.type = "button";
-    more.className = "action-pill-btn";
-    more.textContent = "Show older chats";
-    more.addEventListener("click", () => run(async () => {
-      more.disabled = true;
-      try {
-        await refreshTasks(true);
-      } finally {
-        more.disabled = false;
-      }
-    }));
-    container.append(more);
-  }
+function element(tag, cls, text) {
+  const el = document.createElement(tag);
+  el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  return el;
 }
 
-async function expandConversation(id) {
-  const turns = await api(`/api/conversations/${id}/turns`);
-  expandedConvs.set(id, turns);
+function actionButton(text, label, action, cls = "history-action") {
+  const button = element("button", cls, text);
+  button.type = "button";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.addEventListener("click", () => run(action));
+  return button;
+}
+
+function renderTasks() {
+  if (!conversations) return;
+  const list = byId("savedTasks");
+  const focus = list.contains(document.activeElement) && document.activeElement.dataset.key;
+  list.replaceChildren();
+  for (const tab of ["Projects", "Recent"]) {
+    byId("tab" + tab).setAttribute("aria-pressed", String(historyTab === tab));
+  }
+  byId("showArchive").textContent = archived ? "Show active" : "Archived";
+  byId("searchScope").hidden = !filterFolder;
+  byId("searchScope").textContent = filterFolder ? "Clear folder filter ×" : "";
+  if (historyTab === "Projects" && !searchQuery.trim() && !filterFolder) {
+    for (const group of projectGroups) {
+      const row = element("div", "folder-row");
+      const open = foldersOpen.has(group.id);
+      const toggle = actionButton((open ? "▾  " : "▸  ") + group.label, group.label, async () => {
+        if (open) foldersOpen.delete(group.id);
+        else foldersOpen.add(group.id);
+        localStorage.setItem("folders-open", JSON.stringify([...foldersOpen]));
+        renderTasks();
+        if (!open && !group.page) await fetchGroup(group);
+      }, "folder-name");
+      toggle.dataset.key = group.id;
+      toggle.title = group.root || group.label;
+      toggle.setAttribute("aria-expanded", open);
+      row.append(toggle, element("small", "folder-count", group.count));
+      if (group.available) {
+        row.append(actionButton("+", "New chat in " + group.label, () => newChat(group.root)));
+      } else if (group.id !== "mixed") {
+        row.append(actionButton("↗", "Reconnect original folder", () => addProjectDialog.showModal()));
+      }
+      list.append(row);
+      if (open) {
+        const body = element("div", "folder-chats");
+        body.append(actionButton("Search here", "Search " + group.label, () => {
+          filterFolder = group.id;
+          historySearch.focus();
+          return refreshTasks();
+        }));
+        if (group.page) renderChatRows(body, group.page, group);
+        else body.append(element("small", "history-empty", "Loading…"));
+        list.append(body);
+      }
+    }
+  } else {
+    renderChatRows(list, conversations);
+  }
+  if (focus) list.querySelector('[data-key="' + CSS.escape(focus) + '"]')?.focus({preventScroll:true});
+}
+
+function renderChatRows(list, page, group = null) {
+  if (!page.items.length) list.append(element("div", "history-empty", "No chats here yet."));
+  let heading = "";
+  for (const item of page.items) {
+    const bucket = item.pinned ? "Pinned" : getBucketLabel(item.updated);
+    if (!group && heading !== bucket) {
+      heading = bucket;
+      list.append(element("div", "history-group-title", bucket));
+    }
+    const row = element("div", "conv-row-wrap" + (item.conversation === conversation ? " is-active" : ""));
+    const button = actionButton("", item.title, () => {
+      closeMobileSidebar();
+      return openTask(item.id);
+    }, "conv-row");
+    button.dataset.key = item.conversation;
+    const line = element("div", "conv-title-line");
+    line.append(element("span", "status-dot " + item.status),
+      element("span", "conv-title", (item.pinned ? "★ " : "") + item.title.split("\n")[0]));
+    const meta = [!group && projectName(item.project), item.turns + (item.turns === 1 ? " turn" : " turns"),
+                  relativeTime(item.updated)].filter(Boolean);
+    button.append(line, element("span", "conv-meta", meta.join(" · ")));
+    row.append(button, actionButton("⋯", "Manage " + item.title, () => manageChat(item)));
+    list.append(row);
+  }
+  if (page.more) list.append(actionButton("Show older chats", "Show older chats",
+    () => group ? fetchGroup(group, true) : refreshTasks(true), "action-pill-btn"));
+}
+
+function manageChat(item) {
+  const dialog = byId("manageChat");
+  const update = async changes => {
+    await api("/api/conversations/" + item.conversation, changes, "PATCH");
+    dialog.close();
+    await refreshTasks();
+  };
+  const input = element("input", "chat-name");
+  input.value = item.title;
+  input.maxLength = 120;
+  input.setAttribute("aria-label", "Conversation name");
+  dialog.replaceChildren(element("h2", "", "Manage chat"), input,
+    actionButton("Rename", "Rename", () => update({title:input.value})),
+    actionButton(item.pinned ? "Unpin" : "Pin", "Toggle pin", () => update({pinned:!item.pinned})),
+    actionButton(archived ? "Restore" : "Archive", "Toggle archive", () => update({archived:!archived})),
+    actionButton("Close", "Close", () => dialog.close()));
+  dialog.showModal();
+}
+
+async function getPage(project, previous) {
+  const params = new URLSearchParams({sidebar:"1", archived: archived ? "1" : "0", q:searchQuery.trim()});
+  if (project) params.set("project", project);
+  if (previous?.cursor) params.set("cursor", previous.cursor);
+  const page = await api("/api/conversations?" + params);
+  if (previous) page.items = previous.items.concat(page.items);
+  return page;
+}
+
+async function fetchGroup(group, append = false) {
+  const generation = historyRequest;
+  const previous = group.page;
+  const page = await getPage(group.id, append ? previous : null);
+  if (generation !== historyRequest || group.page !== previous) return;
+  group.page = page;
   renderTasks();
 }
 
@@ -1506,14 +1479,68 @@ async function refreshTasks(append = false) {
     conversations = null;
     return;
   }
-  const params = new URLSearchParams({ offset: append ? conversations.length : 0 });
-  if (searchQuery.trim()) params.set("q", searchQuery.trim());
-  const page = await api(`/api/conversations?${params}`);
+  if (historyTab !== "Recent" && !searchQuery.trim() && !filterFolder) {
+    const groups = await api("/api/projects?archived=" + Number(archived));
+    if (request !== historyRequest) return;
+    projectGroups = groups;
+    historyTab ||= groups.some(g => g.root) ? "Projects" : "Recent";
+    if (historyTab === "Projects") {
+      conversations = {items:[]};
+      renderTasks();
+      await Promise.all(groups.filter(g => foldersOpen.has(g.id)).map(g => fetchGroup(g)));
+      return;
+    }
+  }
+  const page = await getPage(filterFolder, append ? conversations : null);
   if (request !== historyRequest) return;
-  conversations = append ? conversations.concat(page.items) : page.items;
-  moreHistory = page.more;
+  conversations = page;
   renderTasks();
 }
+
+for (const tab of ["Projects", "Recent"]) byId("tab" + tab).onclick = () => {
+  historyTab = tab;
+  localStorage.setItem("history-tab", tab);
+  filterFolder = searchQuery = historySearch.value = "";
+  clearSearch.hidden = true;
+  run(refreshTasks);
+};
+byId("sidebarAddProject").onclick = () => addProjectDialog.showModal();
+byId("showArchive").onclick = () => { archived = !archived; run(refreshTasks); };
+byId("searchScope").onclick = () => { filterFolder = ""; run(refreshTasks); };
+
+async function previousTurns(task, before, initial = false) {
+  const params = new URLSearchParams({transcript:"1"});
+  if (before) params.set("before", before);
+  const page = await api("/api/conversations/" + task.conversation + "/turns?" + params);
+  if (taskId !== task.id || !page.items.length) return;
+  const earlier = document.createDocumentFragment();
+  if (page.more) {
+    const load = actionButton("Earlier messages", "Earlier messages", async () => {
+      load.disabled = true;
+      try {
+        await previousTurns(task, page.items[0].seq);
+        load.remove();
+      } finally { load.disabled = false; }
+    });
+    load.id = "earlier";
+    earlier.append(load);
+  }
+  for (const t of page.items) {
+    if (t.id === task.id) break;
+    const prompt = element("div", "msg msg-user", t.prompt);
+    const answer = element("div", "msg msg-ai", t.answer || statusLabel[t.status]);
+    earlier.append(prompt, answer, actionButton("Activity · " + (t.project || "General"),
+      "Open turn activity", () => openTask(t.id, null, true)));
+  }
+  const height = chatArea.scrollHeight;
+  chat.prepend(earlier);
+  if (initial) scrollToBottom();
+  else chatArea.scrollBy({top:chatArea.scrollHeight - height,behavior:"instant"});
+}
+
+chatArea.addEventListener("scroll", () => {
+  if (chatArea.scrollTop < 30) byId("earlier")?.click();
+});
 
 async function run(fn) {
   errorEl.textContent = "";
@@ -1537,7 +1564,7 @@ async function submitTask(payload) {
   }
   sessionStorage.setItem("voices-task", task.id);
   sessionStorage.removeItem(pendingSubmission);
-  expandedConvs.delete(task.conversation);
+  branchFrom = null;
   await openTask(task.id, task);
   await refreshTasks();
 }
@@ -1644,9 +1671,11 @@ async function send() {
         toggleMenu("modelPickerBtn", "modelMenu");
         throw new Error("Choose a provider with an available model.");
       }
+      if (branchFrom && state.mode !== "edit") throw new Error("Select Edit files to branch from this checkpoint.");
       await submitTask(pending ? JSON.parse(pending) : {
         id: crypto.randomUUID(),
         conversation,
+        branch_from: branchFrom,
         prompt,
         provider: state.provider,
         model: state.model,
@@ -2007,6 +2036,7 @@ byId("addProjectForm").addEventListener("submit", async event => {
     } else {
       await loadOptions();
     }
+    await refreshTasks();
     input.value = "";
     if (addProjectDialog.open) {
       addProjectDialog.close();
@@ -2158,7 +2188,7 @@ byId("undoTask").addEventListener("click", () => run(async () => {
 }));
 
 async function showReview(id, page = 0) {
-  const review = await api(`/api/tasks/${id}/review?${new URLSearchParams({page})}`);
+  const review = await api(`/api/tasks/${id}/review?${new URLSearchParams({page,scope:byId("reviewScope").value})}`);
   if (id !== taskId) return;
   displayedReview = {id, ...review};
   const revisions = [
@@ -2189,13 +2219,23 @@ async function showReview(id, page = 0) {
   byId("reviewPrevious").disabled = !review.page;
   byId("reviewNext").disabled = review.next_page === null;
   byId("reviewNext").textContent = review.next_page === null ? "Next page" : `Next page (${review.next_page + 1})`;
+  byId("branchChat").disabled = !review.tip;
   byId("reviewApply").disabled = !review.can_apply;
   byId("reviewKeep").disabled = !["open", "ready", "kept", "empty", "blocked"].includes(review.state);
-  byId("reviewDiscard").disabled = ["attention", "discarded", "applying", "discarding"].includes(review.state);
+  byId("reviewDiscard").disabled = ["historical", "attention", "discarded", "applying", "discarding"].includes(review.state);
   byId("reviewError").textContent = "";
 }
 
+byId("reviewScope").onchange = () => run(() => showReview(taskId));
+byId("branchChat").onclick = () => {
+  const from = taskId;
+  reviewDialog.close();
+  newChat(viewedTask.project);
+  branchFrom = from;
+  byId("chatTitle").textContent = "New branch · select Edit files to continue";
+};
 byId("reviewTask").addEventListener("click", () => run(async () => {
+  byId("reviewScope").value = "pending";
   await showReview(taskId);
   if (displayedReview?.id === taskId && !reviewDialog.open) reviewDialog.showModal();
 }));
@@ -2271,7 +2311,12 @@ byId("cleanupConfirm").addEventListener("click", async () => {
   }
 });
 
-byId("newChat").addEventListener("click", () => {
+byId("newChat").addEventListener("click", () => newChat());
+function newChat(project = "") {
+  branchFrom = null;
+  state.project = project;
+  state.mode = "read";
+  if (options) syncAllMenusAndLabels();
   source?.close();
   source = null;
   taskId = null;
@@ -2285,7 +2330,7 @@ byId("newChat").addEventListener("click", () => {
   closeMobileSidebar();
   renderTasks();
   msgInput.focus();
-});
+}
 
 /* Initial Boot */
 showEmptyChat();

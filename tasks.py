@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+from conversation_store import Conversations, SCHEMA, backup_legacy, chat_for_write
 from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule
 from command_runners import CommandRunners, settings as runner_settings
 from explorers import Explorers, MAX_CHILDREN, settle
@@ -49,6 +50,8 @@ class Tasks:
         self.model_request = model_request
         self.documentation_fetch = documentation_fetch or fetch_hop
         self.database.parent.mkdir(parents=True, exist_ok=True)
+        backup_legacy(self.database)
+        self.chats = Conversations(self.transaction)
         with self.transaction() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -76,6 +79,7 @@ class Tasks:
                 );
                 CREATE INDEX IF NOT EXISTS task_explorers_parent ON task_explorers(parent);
             """)
+            db.executescript(SCHEMA)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
                 self._status(db, row["id"], "interrupted")
         self.worktrees = Worktrees(worktree_home or self.database.parent / "worktrees", self.transaction)
@@ -192,8 +196,12 @@ class Tasks:
                 raise ValueError("This task uses file-level undo.")
             return review
 
-    def review(self, task, page=0):
-        result = self.worktrees.view(self.review_record(task), page)
+    def review(self, task, page=0, scope="pending"):
+        review = self.review_record(task)
+        if scope in ("turn", "all") and review["tip"]:
+            review = {**review, "base": review.get("turn_base" if scope == "turn" else "initial_base", review["base"]),
+                      "snapshot": True}
+        result = self.worktrees.view(review, page)
         result["can_apply"] = result["can_apply"] and self.get(task)["status"] == "completed"
         return result
 
@@ -202,9 +210,12 @@ class Tasks:
 
         def status(db=None):
             if db is not None:
+                if db.execute("""SELECT 1 FROM tasks WHERE conversation=(SELECT conversation FROM tasks WHERE id=?)
+                              AND status IN ('running','queued','waiting','question','cancelling')""",(task,)).fetchone():
+                    return "running"
                 return self._row(db, task)["status"]
             with self.transaction(write=False) as connection:
-                return self._row(connection, task)["status"]
+                return status(connection)
 
         if action == "apply":
             return self.worktrees.apply(review, status, tip, head)
@@ -333,7 +344,20 @@ class Tasks:
                         or any(saved.get(key) != config.get(key) for key in keys)):
                     raise ValueError("This task ID already belongs to another request.")
                 return summary
-            review = self.worktrees.describe(task, config["project"]) if config.get("mode") == "edit" and config["project"] else None
+            # Legacy in-process callers may reuse an ID across read-only roots.
+            # Fork before looking up context so no workspace or notes cross roots.
+            if build_system is None and config["mode"] == "read" and db.execute(
+                    "SELECT 1 FROM chats WHERE id=? AND root!=?", (conversation,config["project"])).fetchone():
+                conversation = task
+            chat = chat_for_write(db, conversation, config["project"])
+            previous = self.worktrees.get(chat["workspace"], db) if chat and chat["workspace"] else None
+            review = None
+            if previous and previous["state"] == "discarded":
+                raise ValueError("The workspace was released. Start a new chat.")
+            if previous and config["mode"] == "read":
+                config = {**config, "read_workspace": previous["task"]}
+            if config.get("mode") == "edit" and config["project"]:
+                review = self.worktrees.next_turn(task, config["project"], previous, db, config.get("branch_from"))
             if build_system is not None and review is None:
                 config = {**config, "system": build_system()}
             provider = config["provider"]
@@ -343,6 +367,12 @@ class Tasks:
                     "pending": [], "finished": [], "changed": [], "round": 0, "answer": "", "reads": {}}
             db.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
                        (task, conversation, "queued", now, now, json.dumps(data)))
+            db.execute("""INSERT INTO chats(id,root,title,latest,updated,turns,workspace,parent)
+                        VALUES(?,?,?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET
+                        latest=excluded.latest,updated=excluded.updated,turns=turns+1,
+                        workspace=coalesce(excluded.workspace,workspace)""",
+                       (conversation, config["project"], config["prompt"][:72], task, now,
+                        task if review else None, config.get("branch_from")))
             if review:
                 self.worktrees.save(review, db)
             self._event(db, task, "status", {"status": "queued"})
@@ -401,6 +431,9 @@ class Tasks:
             data = json.loads(row["data"])
             if data.get("undo_started"):
                 raise ValueError("This task's changes have been undone or undo is in progress. Start a new task.")
+            if db.execute("SELECT latest FROM chats WHERE id=?", (row["conversation"],)).fetchone() and not db.execute(
+                    "SELECT 1 FROM chats WHERE id=? AND latest=?", (row["conversation"], task)).fetchone():
+                raise ValueError("A newer turn owns this workspace.")
             review = self.worktrees.get(task, db)
             if review and review["state"] not in {"creating", "open", "ready", "empty", "blocked"}:
                 raise ValueError(review["message"])
@@ -503,7 +536,7 @@ class Tasks:
             self.emit(task, kind, payload)
 
         try:
-            review = self.worktrees.get(task)
+            review = self.worktrees.get(data.get("read_workspace", task))
             if review:
                 checkout, execution, dirty = self.worktrees.ensure_checkout(review, check_cancelled)
                 with owned_worktree(checkout, Path(review["origin"])):
@@ -516,7 +549,7 @@ class Tasks:
                         if data.get("use_context"):
                             emit("notice", {"message": "Indexed excerpts were skipped because this task uses a private Git checkout."})
                     status = self._run(task, data, emit, check_cancelled, execution=execution, checkout=checkout)
-                    if status == "completed":
+                    if status == "completed" and not data.get("read_workspace"):
                         data["final_ready"] = True
                         self._persist(task, data)
                         review = self.worktrees.checkpoint(review, check_cancelled)
