@@ -75,6 +75,7 @@ class TurnControl:
             self._event(db, task, "plan", {"plan":[]})
             for row in rows:
                 data.setdefault("steering",[]).append(row["text"])
+                data.setdefault("corrections",[]).append(row["text"])
                 db.execute("UPDATE instructions SET state='consumed' WHERE id=?", (row["id"],))
                 self._event(db,task,"instruction",dict(id=row["id"],state="consumed",kind="steer"))
             self._save(db,task,data)

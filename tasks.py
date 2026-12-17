@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from process_sessions import Processes, SCHEMA as PROCESS_SCHEMA
+import scoped_memory
 from turn_control import CONTROL_SCHEMA, TurnControl
 from conversation_store import Conversations, SCHEMA, backup_legacy, chat_for_write
 from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule
@@ -84,7 +85,7 @@ class Tasks(TurnControl):
                 );
                 CREATE INDEX IF NOT EXISTS task_explorers_parent ON task_explorers(parent);
             """)
-            db.executescript(SCHEMA + CONTROL_SCHEMA + PROCESS_SCHEMA)
+            db.executescript(SCHEMA + CONTROL_SCHEMA + PROCESS_SCHEMA + scoped_memory.SCHEMA)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
                 self._status(db, row["id"], "interrupted")
         self.worktrees = Worktrees(worktree_home or self.database.parent / "worktrees", self.transaction)
@@ -175,6 +176,7 @@ class Tasks(TurnControl):
         result["explorer_model"] = data.get("explorer_model") or ""
         if result["exploration"]:
             result["explorers"] = self.explorers.list(row["id"], db)
+        result["context_sources"] = data.get("context_sources",[])
         result["checks"] = data.get("checks",{})
         result["rounds"] = data.get("round", 0)
         result["plan"] = data.get("plan", [])
@@ -562,7 +564,7 @@ class Tasks(TurnControl):
                         if dirty:
                             emit("notice", {"message": "The origin has uncommitted changes. The task starts from its recorded HEAD."})
                         if data.get("use_context"):
-                            emit("notice", {"message": "Indexed excerpts were skipped because this task uses a private Git checkout."})
+                            emit("notice", {"message": "Using the private checkout for code search."})
                     status = self._run(task, data, emit, check_cancelled, execution=execution, checkout=checkout)
                     if status == "completed" and not data.get("read_workspace"):
                         data["final_ready"] = True
@@ -763,6 +765,19 @@ class Tasks(TurnControl):
                 if not data.get("compactions"):
                     data["history"] = self._history(db, task, row["conversation"], data, before=row["created"])
             data["project_note"] = self.project_note(data["project"])
+        if not data.get("headless"):
+            with self.transaction(write=False) as db:
+                chat_id = self._row(db,task)["conversation"]
+                data["memory"], sources = scoped_memory.context(db, data["project"], chat_id)
+            data["context_sources"] = sources
+            if data.get("project_note"):
+                sources.append({"source":"project note","tokens":round(len(data["project_note"])/3.5)})
+        if root and execution and data.get("use_context"):
+            from code_intelligence import excerpts as workspace_excerpts
+            data["workspace_context"] = workspace_excerpts(root,data["prompt"],checkpoint)
+            if data["workspace_context"]:
+                data.setdefault("context_sources",[]).append({"source":"current checkout",
+                              "tokens":round(len(data["workspace_context"])/3.5)})
         if root and execution is None and data.get("use_context") and not data.get("context_loaded"):
             from context import get_relevant_chunks
 
@@ -777,6 +792,8 @@ class Tasks(TurnControl):
                 emit("notice", {"message": "Project retrieval is unavailable. File tools can still inspect the project."})
             data["context_loaded"] = True
             self._persist(task, data)
+        if data.get("context_sources"):
+            emit("context_sources",{"sources":data["context_sources"]})
         def invoke(system, messages, tools, callback):
             nonlocal end
             kwargs = {"thinking": thinking} if thinking is not None else {}
@@ -921,6 +938,8 @@ class Tasks(TurnControl):
                 command_ran = name in ("run_command","start_process") and action.get("started")
                 if name == "browser_check":
                     checks["Browser"] = "passed" if result.get("passed") else "failed"
+                if (command_ran or result.get("modified")) and data.get("workspace_context"):
+                    data.pop("workspace_context",None)
                 if verification and not action.get("verification") and (command_ran or result.get("modified")):
                     data["verification_needed"] = True
                     data["check_all_paths"] = data.get("check_all_paths") or command_ran

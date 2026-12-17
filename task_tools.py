@@ -69,6 +69,11 @@ SPECS = {spec.name: spec for spec in (
         "pattern": Param("string", "Glob such as **/*.py.", max_length=1000, min_length=1),
         "path": Param("string", "Relative search base.", required=False, default="."),
     }, PROJECT_MODES),
+    ToolSpec("navigate_code","Look up a symbol using the active file revision. Use one-based positions.",{
+        "path":FILE_PATH,"operation":Param("string","Operation",enum=("definition","references","documentSymbol","diagnostics")),
+        "line":Param("integer","Line",minimum=1,default=1,required=False),
+        "column":Param("integer","Column",minimum=1,default=1,required=False),
+    },PROJECT_MODES),
     ToolSpec("grep", "Search UTF-8 project files for a regular expression.", {
         "pattern": Param("string", "Python regular expression.", max_length=1000),
         "path": Param("string", "Relative search base.", required=False, default="."),
@@ -205,6 +210,9 @@ def execute(root, mode, name, args, approved, emit, checkpoint, output_limit, re
     if name in APPROVED and not approved:
         raise ValueError("This action requires approval.")
     checkpoint()
+    if name == "navigate_code":
+        from code_intelligence import navigate
+        return navigate(root,args,checkpoint)
     if name == "run_command":
         return run_command(root, args["command"], emit, checkpoint, output_limit)
     if name == "web_fetch":

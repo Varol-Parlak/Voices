@@ -234,6 +234,22 @@ def create_app(database=None, *, permissions=None, env_path=None):
         project = selected_project(request.args)
         return jsonify(rules=tasks.permissions.listing(project))
 
+    @app.route("/api/memory", methods=["GET","PUT"])
+    def memory_items():
+        import scoped_memory
+        fields = request.args if request.method == "GET" else request.get_json()
+        if not isinstance(fields, Mapping):
+            raise ValueError("Expected memory settings.")
+        project = selected_project(fields) if fields.get("project") else ""
+        chat = str(UUID(str(fields.get("conversation"))))
+        with tasks.transaction(write=request.method=="PUT") as db:
+            current = db.execute("SELECT root FROM chats WHERE id=?", (chat,)).fetchone()
+            if current and current["root"] != project:
+                raise ValueError("This conversation belongs to another project.")
+            if request.method=="PUT":
+                scoped_memory.save(db,project,chat,fields.get("scope"),fields.get("text"))
+            return jsonify(scoped_memory.read(db,project,chat))
+
     @app.get("/api/project-note")
     def get_project_note():
         project = selected_project(request.args)

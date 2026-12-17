@@ -76,6 +76,7 @@
       </div>
       <div class="chat-header-right">
         <span class="header-status-badge" id="headerStatusBadge" hidden></span>
+        <button class="action-pill-btn" type="button" id="openMemory">Memory</button>
         <button class="action-pill-btn" type="button" id="openJobs">Jobs</button>
         <button class="action-pill-btn" id="openSettings" type="button" title="Settings (Ctrl+,)"
                 aria-keyshortcuts="Control+,">Settings</button>
@@ -417,6 +418,7 @@
   <p id="cleanupError" role="alert"></p>
 </dialog>
 
+<dialog class="command-rules-dialog" id="memoryPanel" aria-label="Saved context"></dialog>
 <dialog id="jobsPanel" class="command-rules-dialog worktree-dialog" aria-label="Jobs"></dialog>
 <template id="emptyChat">
   <div class="welcome-hero">

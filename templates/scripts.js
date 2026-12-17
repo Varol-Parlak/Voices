@@ -1257,6 +1257,9 @@ function applyTaskEvent(kind, data, id) {
         statusEl.textContent = flexWaitMessage || statusLabel.running;
       }
       break;
+    case "context_sources":
+      addNotice("Context · " + data.sources.map(s => s.source + " ~" + s.tokens + " tokens").join(" · "));
+      break;
     case "question":
       askQuestion(data,id);
       break;
@@ -2398,6 +2401,35 @@ function newChat(project = "") {
   renderTasks();
   msgInput.focus();
 }
+
+async function showMemory() {
+  const panel = byId("memoryPanel");
+  const context = {conversation,project:state.project};
+  const records = await api("/api/memory?" + new URLSearchParams(context));
+  if (conversation !== context.conversation) return;
+  panel.replaceChildren(element("h2","","Memory"),
+    element("p","","Saved notes are included with the selected model's next request. Leave blank to remove. Never store secrets."));
+  for (const scope of ["conversation","project","personal"]) {
+    if (scope === "project" && !context.project) continue;
+    const entry = records.find(r => r.scope === scope);
+    const area = element("textarea","chat-name");
+    area.rows = 3;
+    area.maxLength = 2000;
+    area.value = entry?.body || "";
+    const label = {personal:"Personal · all chats",conversation:"This conversation",project:"This project"}[scope];
+    area.setAttribute("aria-label",label);
+    const feedback = element("small","",entry ? "User · "+new Date(entry.modified*1000).toLocaleString() : "");
+    panel.append(element("h3","",label),area,actionButton("Save","Save "+label,async () => {
+      try {
+        await api("/api/memory",{...context,scope,text:area.value},"PUT");
+        feedback.textContent = area.value.trim() ? "Saved" : "Removed";
+      } catch (error) { feedback.textContent = error.message; }
+    }),feedback);
+  }
+  panel.append(actionButton("Close","Close memory",()=>panel.close()));
+  panel.showModal();
+}
+byId("openMemory").onclick = () => run(showMemory);
 
 async function showJobs() {
   const panel = byId("jobsPanel");
