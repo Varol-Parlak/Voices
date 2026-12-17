@@ -45,6 +45,26 @@ def create_app(database=None, *, permissions=None, env_path=None):
     app.config.update(TRUSTED_HOSTS=["localhost", "127.0.0.1", "[::1]"], MAX_CONTENT_LENGTH=12 * 1024 * 1024)
     tasks = Tasks(database or BASE_DIR / "memory" / "tasks.sqlite3", permissions=permissions)
 
+    def follow_up(identifier, conversation, prompt, previous):
+        fields = {name: previous[name] for name in ("provider","model","mode","project","voice","use_context",
+                  "explorer_model","exploration","flex","thinking_level") if name in previous}
+        config, system = prepare_task({**fields, "prompt":prompt}, projects=project_options, models=model_catalog,
+                                      voices=voice_options, build_prompt=build_system_prompt)
+        tasks.create(identifier, conversation, config, build_system=system)
+    tasks.queue_handler = follow_up
+
+    @app.post("/api/tasks/<task>/instructions")
+    def instructions(task):
+        return jsonify(state=tasks.instruct(task,request.get_json()))
+
+    @app.get("/api/tasks/<task>/next")
+    def next_turn(task):
+        with tasks.transaction(write=False) as db:
+            row = db.execute("""SELECT latest FROM chats WHERE id=(SELECT conversation FROM tasks WHERE id=?)
+                              AND latest IN (SELECT id FROM instructions WHERE kind='queue' AND state='consumed')""",
+                             (task,)).fetchone()
+        return jsonify(id=row["latest"] if row else None)
+
     @app.before_request
     def same_origin():
         origin = request.headers.get("Origin")

@@ -18,7 +18,7 @@ DIFF = ["--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--ignor
 PATCH_LIMIT = 4_000_000
 PAGE_SIZE = 24_000
 FILE_LIMIT = 1000
-ACTIVE = {"queued", "running", "waiting", "cancelling"}
+ACTIVE = {"queued", "running", "waiting", "question", "cancelling"}
 TERMINAL_REVIEW = {"ready", "empty", "blocked", "kept", "applied", "discarded", "attention"}
 
 

@@ -21,11 +21,12 @@ let displayedReview = null;
 let cleanupSelection = null;
 
 const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
-const activeStatuses = new Set(["queued", "running", "waiting", "cancelling"]);
+const activeStatuses = new Set(["queued", "running", "waiting", "question", "cancelling"]);
 const statusLabel = {
   queued: "Queued",
   running: "Thinking",
   waiting: "Waiting for approval",
+  question: "Waiting for your answer",
   cancelling: "Stopping",
   completed: "Completed",
   failed: "Failed",
@@ -186,6 +187,7 @@ function isTaskActive() {
 
 function syncSendStopButton() {
   const active = isTaskActive();
+  byId("steering").hidden = !active || Boolean(uploadAbort) || currentStatus === "cancelling";
   sendBtn.classList.toggle("is-stop", active);
   if (active) {
     sendBtn.disabled = currentStatus === "cancelling";
@@ -1174,6 +1176,34 @@ function handleEvent(event, id) {
   }
 }
 
+async function giveInstruction(id,kind,text,action) {
+  if (!text.trim()) throw new Error("Enter a message first.");
+  await api("/api/tasks/"+id+"/instructions",{id:crypto.randomUUID(),kind,text,action});
+}
+
+for (const kind of ["steer","queue"]) byId(kind).onclick = () => run(async () => {
+  const text = msgInput.value;
+  const id = taskId;
+  await giveInstruction(id,kind,text);
+  if (id === taskId && msgInput.value === text) {
+    msgInput.value = "";
+    autoResizeInput();
+  }
+});
+
+function askQuestion(data,id) {
+  approval?.remove();
+  const args = data.call.args || data.call.arguments;
+  approval = element("div","approval-card");
+  const input = element("input","chat-name");
+  input.placeholder = "Your answer";
+  approval.append(element("p","",args.question));
+  const answer = text => giveInstruction(id,"answer",text,data.id);
+  for (const choice of args.choices || []) approval.append(actionButton(choice,choice,()=>answer(choice)));
+  approval.append(input, actionButton("Answer","Send answer",()=>answer(input.value)));
+  chat.append(approval);
+}
+
 function applyTaskEvent(kind, data, id) {
   switch (kind) {
     case "explorer":
@@ -1214,6 +1244,10 @@ function applyTaskEvent(kind, data, id) {
             updateUndoControls(task);
           }
           await refreshTasks();
+          if (task.status === "completed" && taskId === id) {
+            const next = await api("/api/tasks/"+id+"/next");
+            if (taskId === id && next.id && next.id !== id) await openTask(next.id);
+          }
         });
       }
       break;
@@ -1222,6 +1256,14 @@ function applyTaskEvent(kind, data, id) {
         flexWaitMessage = data.message;
         statusEl.textContent = flexWaitMessage || statusLabel.running;
       }
+      break;
+    case "question":
+      askQuestion(data,id);
+      break;
+    case "instruction":
+      if (data.state === "received" || data.kind === "answer") {
+        addNotice((data.kind === "queue" ? "Queued · " : "You · ") + data.text,false);
+      } else addNotice("Updated instructions applied.",false);
       break;
     case "approval":
       showApproval(data, id);

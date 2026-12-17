@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+from turn_control import CONTROL_SCHEMA, TurnControl
 from conversation_store import Conversations, SCHEMA, backup_legacy, chat_for_write
 from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule
 from command_runners import CommandRunners, settings as runner_settings
@@ -30,7 +31,8 @@ TERMINAL = {"cancelled", "interrupted", "completed", "failed"}
 FILE_MUTATIONS = {name for name, spec in SPECS.items() if spec.mutates_files}
 TRANSITIONS = {
     "queued": {"running", "cancelled", "interrupted"},
-    "running": {"waiting", "cancelling", "interrupted", "completed", "failed"},
+    "question": {"queued", "cancelled"},
+    "running": {"question", "waiting", "cancelling", "interrupted", "completed", "failed"},
     "waiting": {"queued", "cancelled"},
     "cancelling": {"cancelled", "interrupted"},
     "cancelled": {"queued"},
@@ -42,11 +44,12 @@ class Cancelled(Exception):
     pass
 
 
-class Tasks:
+class Tasks(TurnControl):
     def __init__(self, database, permissions=None, *, model_request=None, worktree_home=None, documentation_fetch=None):
         self.database = Path(database)
         self.permissions = Permissions(permissions or APP_DATA / "memory" / "permissions.json")
         self.file_lock = threading.Lock()
+        self.queue_handler = None
         self.model_request = model_request
         self.documentation_fetch = documentation_fetch or fetch_hop
         self.database.parent.mkdir(parents=True, exist_ok=True)
@@ -79,7 +82,7 @@ class Tasks:
                 );
                 CREATE INDEX IF NOT EXISTS task_explorers_parent ON task_explorers(parent);
             """)
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + CONTROL_SCHEMA)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
                 self._status(db, row["id"], "interrupted")
         self.worktrees = Worktrees(worktree_home or self.database.parent / "worktrees", self.transaction)
@@ -171,6 +174,8 @@ class Tasks:
             result["explorers"] = self.explorers.list(row["id"], db)
         result["rounds"] = data.get("round", 0)
         result["plan"] = data.get("plan", [])
+        if row["status"] == "question":
+            result["question"] = data["pending"][0]
         if row["status"] == "waiting":
             result["approval"] = data["pending"][0]
         review = self.worktrees.get(row["id"], db)
@@ -375,6 +380,8 @@ class Tasks:
                         task if review else None, config.get("branch_from")))
             if review:
                 self.worktrees.save(review, db)
+            db.execute("UPDATE instructions SET state='consumed' WHERE id=? AND kind='queue' AND conversation=?",
+                       (task,conversation))
             self._event(db, task, "status", {"status": "queued"})
         self._launch(task)
         return self.get(task)
@@ -418,7 +425,7 @@ class Tasks:
     def cancel(self, task):
         with self.transaction() as db:
             status = self._row(db, task)["status"]
-            if status in ("waiting", "queued"):
+            if status in ("waiting", "question", "queued"):
                 self._status(db, task, "cancelled")
             elif status == "running":
                 self._status(db, task, "cancelling")
@@ -576,6 +583,9 @@ class Tasks:
                 current = self._row(db, task)["status"]
                 if current == "cancelling":
                     status = "cancelled"
+                if current in ("running", "cancelling") and status == "completed" and self._steering_pending(db,task):
+                    # A correction arrived while the previous checkpoint was finalizing.
+                    db.execute("UPDATE instructions SET kind='queue' WHERE task=? AND state='received'", (task,))
                 if current in ("running", "cancelling"):
                     if data.get("exploration"):
                         settle(data, self.explorers.list(task, db))
@@ -585,6 +595,9 @@ class Tasks:
                     self._status(db, task, status)
                     if status == "completed":
                         self._event(db, task, "summary", {"changed": data["changed"]})
+
+        if status == "completed":
+            self._next_queued(task)
 
     def _apply_policy(self, data, root, name, args, action):
         command = args.get("command", "")
@@ -633,8 +646,15 @@ class Tasks:
             data["remaining_seconds"] = max(0, remaining)
             data["elapsed"] = elapsed
             self._save(db, task, data)
-            self._status(db, task, "waiting")
-            self._event(db, task, "approval", action)
+            relaunch = self._steering_pending(db, task)
+            question = action["call"]["name"] == "ask_user"
+            self._status(db, task, "question" if question else "waiting")
+            if relaunch:
+                self._status(db, task, "queued")
+            else:
+                self._event(db, task, "question" if question else "approval", action)
+        if relaunch:
+            self._launch(task)
 
     def _fetch_documentation(self, task, data, action, args, checkpoint, limit):
         url = action.get("fetch_url") or destination(args["url"])[0]
@@ -777,6 +797,8 @@ class Tasks:
             if data.pop("final_ready", False):
                 return "completed"
             while data["pending"]:
+                if self._consume_steering(task, data):
+                    break
                 action = data["pending"][0]
                 call = action["call"]
                 name = call["name"]
@@ -797,7 +819,14 @@ class Tasks:
                             call.pop("arguments", None)
                         if name == "run_command":
                             self._prepare_command(data, action)
-                        if name == "spawn_agent":
+                        if name == "ask_user":
+                            if data.get("headless"):
+                                raise ValueError("Interactive questions are unavailable in headless mode.")
+                            if "answer" not in action:
+                                self._wait_for_action(task, data, action, end - time.monotonic(), elapsed())
+                                return None
+                            result = {"answer": action["answer"]}
+                        elif name == "spawn_agent":
                             result = self._explore(task, data, root, action, limits, checkpoint, emit)
                         elif name == "use_skill":
                             result = load(root, args["name"], args["file"])
@@ -909,6 +938,11 @@ class Tasks:
                     data["messages"].append(user_message(provider, nudge))
                     emit("notice", {"message": nudge})
                 self._persist(task, data)
+            self._consume_steering(task, data)
+            if data.get("steering"):
+                for note in data.pop("steering"):
+                    data["messages"].append(user_message(provider,note))
+                self._persist(task,data)
             if data["round"] - data.get("run_round_start", 0) >= limits.rounds:
                 raise LimitReached("Task tool round limit reached.")
             turn, answer = model_output(data, limits, available, invoke, emit,
@@ -917,6 +951,8 @@ class Tasks:
             data["messages"].append(turn.message)
             data["round"] += 1
             if not turn.calls:
+                if self._consume_steering(task, data):
+                    continue
                 if verification and data.get("verification_needed"):
                     action = {"id": uuid.uuid4().hex, "directory": str(root), "verification": True,
                               "call": {"name": "run_command", "args": {"command": verification}}}

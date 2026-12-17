@@ -113,6 +113,11 @@ SPECS = {spec.name: spec for spec in (
     ToolSpec("delete_file", "Request approval to delete a file.", {
         "path": FILE_PATH, "revision": LEGACY_REVISION,
     }, EDIT_MODE, mutates_files=True),
+    ToolSpec("ask_user", "Pause to ask a necessary clarification. Never use for permissions.", {
+        "question": Param("string","Question for the user.",min_length=1,max_length=1000),
+        "choices": Param("array","Suggested answers.",items=Param("string","Answer",max_length=200),
+                         maximum=6,required=False,default=[]),
+    }, PROJECT_MODES),
     ToolSpec("update_plan", "Set the current task plan. Keep at most one step in progress.", {
         "plan": Param("array", "Full task plan in execution order.", minimum=1, maximum=20,
                       items=Param("object", "Plan step.", items={
