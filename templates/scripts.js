@@ -1663,7 +1663,7 @@ async function send() {
   busy = true;
   syncSendStopButton();
   try {
-    if (file) {
+    if (file && !state.project) {
       const controller = new AbortController();
       uploadAbort = controller;
       syncSendStopButton();
@@ -1714,11 +1714,22 @@ async function send() {
         throw new Error("Choose a provider with an available model.");
       }
       if (branchFrom && state.mode !== "edit") throw new Error("Select Edit files to branch from this checkpoint.");
+      let image;
+      if (file && !pending) {
+        if (file.size > 2097152) throw new Error("Select an image under 2 MiB.");
+        if (!window.confirm("Include this image in the coding request to " + state.provider + " / " + state.model + "?")) return;
+        image = await new Promise((resolve,reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result.split(",")[1]);
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+      }
       await submitTask(pending ? JSON.parse(pending) : {
         id: crypto.randomUUID(),
         conversation,
-        branch_from: branchFrom,
-        prompt,
+        branch_from: branchFrom, image,
+        prompt: prompt || "Inspect this image in the project.",
         provider: state.provider,
         model: state.model,
         flex: state.provider === "gemini" && state.flex,
@@ -1730,6 +1741,7 @@ async function send() {
         voice: state.voice,
         use_context: state.useContext,
       });
+      if (file) setAttachedFile(null);
       msgInput.value = "";
       autoResizeInput();
     }
@@ -2233,6 +2245,8 @@ async function showReview(id, page = 0) {
   const review = await api(`/api/tasks/${id}/review?${new URLSearchParams({page,scope:byId("reviewScope").value})}`);
   if (id !== taskId) return;
   displayedReview = {id, ...review};
+  byId("reviewFindings").textContent = "";
+  byId("reviewIndependent").disabled = !review.tip;
   const revisions = [
     `Branch ${review.branch}`, `Base ${review.base}`, `Task tip ${review.tip || "Pending checkpoint"}`,
   ];
@@ -2268,6 +2282,17 @@ async function showReview(id, page = 0) {
   byId("reviewError").textContent = "";
 }
 
+byId("reviewIndependent").onclick = async () => {
+  const review = displayedReview;
+  if (!window.confirm("Send the task request, checks and first pending patch page to " +
+      viewedTask.provider + " / " + viewedTask.model + " for an independent review?")) return;
+  const out = byId("reviewFindings");
+  out.textContent = "Reviewing…";
+  try {
+    const result = await api("/api/tasks/"+review.id+"/critique",{tip:review.tip});
+    if (review === displayedReview) out.textContent = (result.partial ? "Partial diff · " : "") + result.text;
+  } catch (err) { out.textContent = err.message; }
+};
 byId("reviewScope").onchange = () => run(() => showReview(taskId));
 byId("branchChat").onclick = () => {
   const from = taskId;

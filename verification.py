@@ -19,6 +19,28 @@ def project_text(path, max_bytes=64_000):
         return None
 
 
+def verification_profile(root):
+    """Snapshot the approved check candidates before any model edits."""
+    path = ProjectPaths(root).candidates([".voices/checks.json"]).get(".voices/checks.json")
+    if path and path.is_file():
+        checks = json.loads(project_text(path) or "null")
+        if not isinstance(checks,list) or not 1 <= len(checks) <= 12:
+            raise ValueError("Use 1 to 12 checks in .voices/checks.json.")
+        for check in checks:
+            if (not isinstance(check,dict) or not  {"name","command"} <= check.keys()
+                    or check.keys()-{"name","command","paths"} or not all(
+                        isinstance(check[k],str) and 0<len(check[k].strip())<=8000
+                        and len(check[k].splitlines())==1 and "\0" not in check[k] for k in ("name","command"))
+                    or not isinstance(check.get("paths",[]),list)
+                    or not all(isinstance(p,str) for p in check.get("paths",[]))):
+                raise ValueError("Each check needs a name, command and optional path patterns.")
+        if len({c["name"] for c in checks})!=len(checks):
+            raise ValueError("Give each check a distinct name.")
+        return checks
+    command = verification_command(root)
+    return [{"name":"Project check","command":command}] if command else []
+
+
 def verification_command(root):
     candidates = ProjectPaths(root).candidates(
         [".voices/verify.txt", "package.json", "pyproject.toml", "pytest.ini", "tests", "requirements.txt"]

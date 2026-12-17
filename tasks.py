@@ -20,7 +20,8 @@ from handoffs import NOTES_LIMIT, capture, describe
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, trim_pinned_results, user_message
 from project_paths import APP_DATA, owned_worktree
-from verification import verification_command
+from context_budget import SUMMARY_SYSTEM
+from verification import verification_profile
 from skills import discover, fit_result, load, pinned_start
 from task_request import render_system
 from task_runtime import charged, check_repetition, check_stall, check_token_limit, model_output
@@ -174,6 +175,7 @@ class Tasks(TurnControl):
         result["explorer_model"] = data.get("explorer_model") or ""
         if result["exploration"]:
             result["explorers"] = self.explorers.list(row["id"], db)
+        result["checks"] = data.get("checks",{})
         result["rounds"] = data.get("round", 0)
         result["plan"] = data.get("plan", [])
         if row["status"] == "question":
@@ -744,9 +746,14 @@ class Tasks(TurnControl):
         flex = provider == "gemini" and data.get("flex", False)
         mode = data["mode"]
         if root and mode == "edit" and not data.get("fixture_eval") and "verification_command" not in data:
-            data["verification_command"] = verification_command(root)
+            profile = verification_profile(root)
+            data["profile"] = profile
+            data["verification_command"] = profile[0]["command"] if profile else None
+            data["checks"] = {c["name"]:"not run" for c in profile} or {"Project":"unverified"}
             self._persist(task, data)
         verification = data.get("verification_command")
+        profile = data.get("profile", [{"name":"Project check","command":verification}] if verification else [])
+        checks = data.setdefault("checks",{})
         available = schemas(mode, exploration=data.get("exploration", False), skills=bool(discover(root))) if root else []
         if data.get("exploration") and settle(data, self.explorers.list(task)):
             self._persist(task, data)
@@ -779,6 +786,9 @@ class Tasks(TurnControl):
                 kwargs["seed"] = data["seed"]
             checkpoint()
             started = time.monotonic()
+            if data.get("next_image") and system != SUMMARY_SYSTEM:
+                from browser_checks import with_image
+                messages = with_image(provider, messages, data.pop("next_image"))
             try:
                 return (self.model_request or request_turn)(
                     provider, model, system, messages, tools, callback,
@@ -825,7 +835,22 @@ class Tasks(TurnControl):
                             call.pop("arguments", None)
                         if name in ("run_command","start_process","process_control"):
                             self._prepare_command(data, action)
-                        if name in ("start_process","process_control"):
+                        if name == "browser_check":
+                            from browser_checks import check_page, local_origin
+                            local_origin(args["url"])
+                            if data.get("headless") or self._command_runner(data)["kind"] != "local":
+                                raise ValueError("Local browser checks require an interactive local runner.")
+                            if "decision" not in action:
+                                self._wait_for_action(task,data,action,end-time.monotonic(),elapsed())
+                                return None
+                            if not action["decision"]:
+                                raise ValueError("Browser check declined.")
+                            action["started"] = True
+                            self._persist(task,data,"tool_started",action)
+                            result = check_page(args,checkpoint)
+                            if "image" in result:
+                                data["next_image"] = result.pop("image")
+                        elif name in ("start_process","process_control"):
                             if data.get("headless"):
                                 raise ValueError("Process sessions require an interactive chat.")
                             operation = args.get("operation","start")
@@ -894,13 +919,23 @@ class Tasks(TurnControl):
                     except (ValueError, OSError) as exc:
                         result = {"error": str(exc)}
                 command_ran = name in ("run_command","start_process") and action.get("started")
-                if verification and (command_ran or result.get("modified")):
+                if name == "browser_check":
+                    checks["Browser"] = "passed" if result.get("passed") else "failed"
+                if verification and not action.get("verification") and (command_ran or result.get("modified")):
                     data["verification_needed"] = True
-                if verification and name == "run_command" and isinstance(args, dict) and args.get("command") == verification:
-                    if result.get("exit_code") == 0 or action.get("verification"):
-                        data["verification_needed"] = False
-                        data["verification_failed"] = result.get("exit_code") != 0
+                    data["check_all_paths"] = data.get("check_all_paths") or command_ran
+                    for check in profile:
+                        checks[check["name"]] = "not run"
+                        if command_ran and args.get("command")==check["command"] and result.get("exit_code")==0:
+                            checks[check["name"]] = "passed"
+                    data["verification_failed"] = False
                 if action.get("verification"):
+                    verification = args["command"]
+                    label = action.get("stage","Project check")
+                    failed = result.get("exit_code") != 0
+                    checks[label] = ("unavailable" if "error" in result else "failed") if failed else "passed"
+                    data["verification_failed"] = failed
+                    data["verification_needed"] = not failed
                     report = json.dumps(result, ensure_ascii=False)[:limits.tool_chars]
                     data["messages"].append(user_message(provider,
                         f"Voices verification check: {verification}. "
@@ -984,11 +1019,24 @@ class Tasks(TurnControl):
                 if self._consume_steering(task, data):
                     continue
                 if verification and data.get("verification_needed"):
-                    action = {"id": uuid.uuid4().hex, "directory": str(root), "verification": True,
-                              "call": {"name": "run_command", "args": {"command": verification}}}
-                    data["pending"] = [action]
-                    self._persist(task, data, "tool_requests", {"actions": [action]})
-                    continue
+                    from fnmatch import fnmatch
+                    for check in profile:
+                        if checks.get(check["name"]) == "passed":
+                            continue
+                        if check.get("paths") and not data.get("check_all_paths") and not any(
+                                fnmatch(path,pattern) for path in data["changed"] for pattern in check["paths"]):
+                            checks[check["name"]] = "skipped"
+                            continue
+                        action = {"id": uuid.uuid4().hex, "directory": str(root), "verification": True,
+                                  "stage":check["name"],"call":{"name":"run_command","args":{"command":check["command"]}}}
+                        data["pending"] = [action]
+                        self._persist(task,data,"tool_requests",{"actions":[action]})
+                        break
+                    if data["pending"]:
+                        continue
+                    data["verification_needed"] = False
+                if data.get("checks"):
+                    emit("notice", {"message":"Checks · " + ", ".join(k+" "+v for k,v in checks.items())})
                 data["answer"] = answer
                 if data.get("verification_failed"):
                     self._persist(task, data, "error", {

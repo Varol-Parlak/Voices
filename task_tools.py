@@ -113,6 +113,16 @@ SPECS = {spec.name: spec for spec in (
     ToolSpec("delete_file", "Request approval to delete a file.", {
         "path": FILE_PATH, "revision": LEGACY_REVISION,
     }, EDIT_MODE, mutates_files=True),
+    ToolSpec("browser_check","Request a local Playwright check. Screenshots are sent to the selected model.",{
+        "url":Param("string","Explicit HTTP loopback URL with port.",max_length=2048),
+        "mobile":Param("boolean","Mobile viewport",required=False,default=False),
+        "screenshot":Param("boolean","Include a screenshot in the next model turn",required=False,default=False),
+        "steps":Param("array","Ordered interactions",required=False,default=[],maximum=12,items=Param("object","Step",items={
+            "action":Param("string","Operation",enum=("click","fill","expect")),
+            "selector":Param("string","CSS selector",min_length=1,max_length=300),
+            "value":Param("string","Input or expected text",required=False,default="",max_length=1000),
+        })),
+    },EDIT_MODE),
     ToolSpec("ask_user", "Pause to ask a necessary clarification. Never use for permissions.", {
         "question": Param("string","Question for the user.",min_length=1,max_length=1000),
         "choices": Param("array","Suggested answers.",items=Param("string","Answer",max_length=200),
