@@ -8,7 +8,7 @@ from pathlib import Path
 
 from git_tools import git_top
 from skills import catalog, discover
-from task_tools import resolve_path
+from project_paths import resolve_path
 
 INSTRUCTION_LIMIT = 32 * 1024
 INSTRUCTION_NAMES = ("AGENTS.md", "GEMINI.md", "CLAUDE.md")

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from gemini_thinking import thinking_levels
 from project_paths import APP_DATA, resolve_path
+from project_registry import get_goal_profile
 from prompts import build_system_prompt
 
 
@@ -23,9 +24,8 @@ def render_system(config, root, *, voices=voice_options, build_prompt=build_syst
         except (OSError, UnicodeError):
             pass
     if profile_enabled and config.get("goal") and config.get("use_context"):
-        from context import get_goal_profile, load_goals
         try:
-            profile = get_goal_profile(config["goal"], load_goals())
+            profile = get_goal_profile(config["goal"])
         except (OSError, ValueError):
             pass
     return build_prompt(root=root, mode=config["mode"], provider=config["provider"], model=config["model"],
@@ -53,8 +53,10 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
         raise ValueError("Select a valid provider and model.")
     if provider == "gemini" and not os.getenv("GEMINI_API_KEY"):
         raise ValueError("Set GEMINI_API_KEY in the backend environment.")
-    if provider == "gemini" and model not in models()["gemini"]:
-        raise ValueError("Select a model configured in VOICES_GEMINI_MODELS.")
+    if provider == "gemini":
+        gemini_models = models()["gemini"]
+        if model not in gemini_models:
+            raise ValueError("Select a model configured in VOICES_GEMINI_MODELS.")
     thinking_level = data.get("thinking_level")
     if thinking_level is not None and (provider != "gemini" or thinking_level not in thinking_levels(model)):
         raise ValueError("Select a thinking level supported by the chosen Gemini model.")
@@ -66,7 +68,7 @@ def prepare_task(data, *, projects, models, voices, build_prompt=build_system_pr
     if type(exploration) is not bool or not isinstance(explorer_model, str) or len(explorer_model) > 199:
         raise ValueError("Select valid explorer options.")
     if exploration and explorer_model:
-        if provider == "gemini" and explorer_model not in models()["gemini"]:
+        if provider == "gemini" and explorer_model not in gemini_models:
             raise ValueError("Select an explorer from the configured Gemini models.")
         if provider == "ollama" and explorer_model.endswith((":cloud", "-cloud")):
             raise ValueError("Select an Ollama explorer installed locally.")

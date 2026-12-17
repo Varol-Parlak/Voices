@@ -5,8 +5,8 @@ import os
 import secrets
 import sqlite3
 import sys
-import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from uuid import UUID
 
@@ -28,6 +28,13 @@ BASE_DIR = Path(__file__).resolve().parent
 
 def project_options():
     return configured_folders()
+
+
+def selected_project(fields):
+    project = fields.get("project") if isinstance(fields, Mapping) else None
+    if not isinstance(project, str) or project not in project_options():
+        raise ValueError("Select a configured project folder.")
+    return project
 
 
 def create_app(database=None, *, permissions=None, env_path=None):
@@ -140,6 +147,16 @@ def create_app(database=None, *, permissions=None, env_path=None):
             return jsonify(error="Could not save the local project registry. Check its permissions."), 500
         return jsonify(path=path, goal=goal), 201 if created else 200
 
+    @app.get("/api/conversations")
+    def conversations():
+        query = request.args.get("q", "").strip()
+        return jsonify(tasks.conversations(int(request.args.get("offset", "0")), query,
+                                           project_options() if query else None))
+
+    @app.get("/api/conversations/<uuid:conversation>/turns")
+    def conversation_turns(conversation):
+        return jsonify(tasks.conversation_turns(str(conversation)))
+
     @app.get("/api/tasks")
     def listing():
         return jsonify(tasks.list())
@@ -157,54 +174,36 @@ def create_app(database=None, *, permissions=None, env_path=None):
 
     @app.get("/api/permissions")
     def permission_list():
-        project = request.args.get("project")
-        if project not in project_options():
-            raise ValueError("Select a configured project folder.")
+        project = selected_project(request.args)
         return jsonify(rules=tasks.permissions.listing(project))
 
     @app.get("/api/project-note")
     def get_project_note():
-        project = request.args.get("project")
-        if project not in project_options():
-            raise ValueError("Select a configured project folder.")
+        project = selected_project(request.args)
         return jsonify(note=tasks.project_note(project))
 
     @app.get("/api/command-runner")
     def get_command_runner():
-        project = request.args.get("project")
-        if project not in project_options():
-            raise ValueError("Select a configured project folder.")
+        project = selected_project(request.args)
         return jsonify(tasks.permissions.runner(project))
 
     @app.put("/api/command-runner")
     def set_command_runner():
         data = request.get_json()
-        if not isinstance(data, dict) or not isinstance(data.get("project"), str):
-            raise ValueError("Select a configured project folder.")
-        project = data["project"]
-        if project not in project_options():
-            raise ValueError("Select a configured project folder.")
+        project = selected_project(data)
         return jsonify(tasks.permissions.set_runner(project, runner_settings(data.get("runner"))))
 
     @app.put("/api/project-note")
     def set_project_note():
         data = request.get_json()
-        if not isinstance(data, dict) or not isinstance(data.get("project"), str):
-            raise ValueError("Select a configured project folder.")
-        project = data["project"]
-        if project not in project_options():
-            raise ValueError("Select a configured project folder.")
+        project = selected_project(data)
         tasks.save_project_note(project, data.get("note"))
         return jsonify(note=data["note"])
 
     @app.delete("/api/permissions")
     def permission_remove():
         data = request.get_json()
-        if not isinstance(data, dict) or not isinstance(data.get("project"), str):
-            raise ValueError("Select a configured project folder.")
-        project = data["project"]
-        if project not in project_options():
-            raise ValueError("Select a configured project folder.")
+        project = selected_project(data)
         tasks.permissions.remove(project, data.get("id"))
         return jsonify(rules=tasks.permissions.listing(project))
 
@@ -265,24 +264,24 @@ def create_app(database=None, *, permissions=None, env_path=None):
 
     @app.get("/api/tasks/<task>/events")
     def events(task):
-        tasks.get(task)
         after = max(0, int(request.headers.get("Last-Event-ID", "0")))
+        first_page = tasks.event_page(task, after)
 
         def generate():
             cursor = after
+            status, batch = first_page
             for _ in range(60):
-                while batch := tasks.events(task, cursor):
+                while batch:
                     for event in batch:
                         cursor = event["id"]
                         yield f"id: {cursor}\ndata: {json.dumps(event)}\n\n"
-                if tasks.get(task)["status"] in TERMINAL:
-                    # Terminal state and its event are committed together.
-                    for event in tasks.events(task, cursor):
-                        yield f"id: {event['id']}\ndata: {json.dumps(event)}\n\n"
+                    status, batch = tasks.event_page(task, cursor)
+                if status in TERMINAL:
                     yield "event: end\ndata: {}\n\n"
                     return
                 yield ": heartbeat\n\n"
                 time.sleep(0.5)
+                status, batch = tasks.event_page(task, cursor)
 
         return Response(generate(), mimetype="text/event-stream", headers={"Cache-Control": "no-store"})
 
@@ -294,17 +293,13 @@ def create_app(database=None, *, permissions=None, env_path=None):
         if not file or not file.mimetype.startswith("image/"):
             raise ValueError("Select an image.")
         prompt = request.form.get("prompt", "").strip()[:12000] or "Describe this image."
-        with tempfile.NamedTemporaryFile(delete=False) as temporary:
-            file.save(temporary)
-            path = Path(temporary.name)
+        image = file.read()
 
         def generate():
             try:
-                yield from read_text(path, prompt)
+                yield from read_text(image, prompt)
             except Exception:
                 yield "Image analysis failed. Start Ollama and check that minicpm-v is installed."
-            finally:
-                path.unlink(missing_ok=True)
 
         return Response(generate(), mimetype="text/plain")
 

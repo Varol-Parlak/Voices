@@ -26,6 +26,20 @@ class AppSettingsTests(unittest.TestCase):
     def put(self, data):
         return self.client.put("/api/settings", json=data, headers={"X-Voices-Token": self.token})
 
+    def test_startup_lists_only_local_chat_models(self):
+        with patch("providers.HTTPConnection") as connect:
+            connection = connect.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = (
+                b'{"models":[{"model":"local:7b"},{"model":"hosted:cloud"},{"model":"other-cloud"},'
+                b'{"model":"nomic-embed-text"},{"model":"minicpm-v"},{"model":null}]}'
+            )
+            options = self.client.get("/api/options").json
+            self.assertEqual(options["models"]["ollama"], ["local:7b"])
+            connection.request.assert_called_once_with("GET", "/api/tags")
+            connection.close.assert_called_once()
+
     def test_settings_key_is_write_only_and_options_update_live(self):
         self.assertFalse(self.client.get("/api/settings").json["gemini_api_key_set"])
         key = "fixture-private-key"
@@ -35,8 +49,9 @@ class AppSettingsTests(unittest.TestCase):
         self.assertNotIn(key, updated.get_data(as_text=True))
         self.assertNotIn(key, self.client.get("/api/settings").get_data(as_text=True))
         self.assertEqual(self.env["GEMINI_API_KEY"], key)
-        with patch("providers.ollama.Client", side_effect=OSError):
+        with patch("providers.HTTPConnection", side_effect=OSError):
             options = self.client.get("/api/options").json
+            self.assertEqual(options["models"]["ollama"], ["llama3.1:8b"])
             self.assertTrue(options["gemini_configured"])
             self.assertEqual(options["models"]["gemini"], ["gemini-test"])
 

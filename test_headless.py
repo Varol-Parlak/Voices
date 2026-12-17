@@ -11,11 +11,11 @@ from unittest.mock import patch
 from command_policy import headless_command, invocation_grant
 from evals.cases import CASES
 from evals.compare import compare_reports
-from evals.run import decode_worker, run_case
+from evals.run import decode_worker, main as eval_main, run_case
 from evals.verify import verify
 from providers import ModelTurn
 from server import create_app
-from web_test_support import web_client
+from test_support import web_client
 from voices_cli import run_headless, usage_totals
 
 
@@ -158,15 +158,33 @@ class EvalTests(unittest.TestCase):
         self.assertEqual(outcome, "fail")
 
     def test_worker_timeout_and_malformed_result_are_distinct(self):
-        with patch("evals.run.WORKER", "import time; time.sleep(10)"):
-            report = run_case("boundary-bug", 1, {**self.settings, "timeout": 1})
-        self.assertEqual(report["failure_category"], "timeout")
+        for worker in ("import time; time.sleep(10)", "import os,time; os.close(1); time.sleep(10)"):
+            with self.subTest(worker=worker), patch("evals.run.WORKER", worker):
+                report = run_case("boundary-bug", 1, {**self.settings, "timeout": 1})
+                self.assertEqual(report["failure_category"], "timeout")
         with patch("evals.run.WORKER", "print('{}')"):
             report = run_case("boundary-bug", 1, self.settings)
         self.assertEqual(report["failure_category"], "malformed_worker_result")
         for result in (b"[]", b"null", b'{"schema_version":1,"status":[]}'):
             with self.assertRaises(ValueError):
                 decode_worker(result)
+
+    def test_live_retest_requires_explicit_trust_before_spending_tokens(self):
+        args = ["--provider", "ollama", "--model", "fixture", "--yes", "--output", "unused.json"]
+        record = {"verifier": "pass", "result": "completed", "passed": True}
+        with patch("evals.run.run_case", return_value=record) as run, patch("evals.run.write_json"), patch(
+            "evals.run.harness_revision"
+        ), patch("sys.stderr"):
+            self.assertEqual(eval_main(args), 0)
+            self.assertEqual({call.args[0] for call in run.call_args_list},
+                             set(CASES) - {"documentation-lookup", "test-fix-retest"})
+            run.reset_mock()
+            with self.assertRaises(SystemExit) as error:
+                eval_main([*args, "--case", "test-fix-retest"])
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+            self.assertEqual(eval_main([*args, "--case", "test-fix-retest", "--trust-project-code"]), 0)
+            self.assertEqual(run.call_args.args[0], "test-fix-retest")
 
     def test_reproducible_replay_and_comparison(self):
         def record(case, repeat=1, *, passed=True, revision="r"):

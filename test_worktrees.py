@@ -1,5 +1,4 @@
 import json
-import os
 import shutil
 import sqlite3
 import subprocess
@@ -15,7 +14,7 @@ from uuid import uuid4
 
 from providers import ModelTurn
 from server import create_app
-from web_test_support import web_client
+from test_support import mock_environment, web_client
 from voices_cli import main as cli_main, run_headless
 from worktrees import Worktrees
 
@@ -315,8 +314,8 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(self.git("diff", "--cached", "--name-only").strip(), b"src/file.txt")
 
     def test_paged_patch_reports_all_changes(self):
-        with patch.dict(os.environ, {"VOICES_OLLAMA_NUM_CTX": "65536", "VOICES_CONTEXT_TOKENS": "65536",
-                                    "VOICES_MAX_CONTEXT_CHARS": ""}):
+        with mock_environment({"VOICES_OLLAMA_NUM_CTX": "65536", "VOICES_CONTEXT_TOKENS": "65536",
+                               "VOICES_MAX_CONTEXT_CHARS": ""}):
             task = self.edit("p" * 25_000)
         first, second = self.view(task), self.view(task, 1)
         self.assertEqual(first["next_page"], 1)

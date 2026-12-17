@@ -1,219 +1,91 @@
+import ast
 import json
 import os
-import chromadb
-import ast
-import threading
 import tempfile
+import threading
 from pathlib import Path
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler
-from memory import OllamaEmbeddings, CHROMA_DIR
-from project_paths import ENV_TEMPLATES, ProjectPaths
-from project_registry import configured_folders, load_goals
 
-BASE_DIR            = Path(__file__).parent
-INDEX_CACHE_FILE    = CHROMA_DIR.parent / "project_index_v3.json"
-CHUNK_SIZE          = 20   
-TOP_K_CHUNKS        = 4    
-MAX_EXCERPT_CHARS   = 3000
-INDEXED_EXTENSIONS  = {".py", ".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".html", ".css", ".js"}
-DISTANCE_THRESHOLD  = 400.0
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
+
+from memory import CHROMA_DIR, OllamaEmbeddings
+from project_paths import ENV_TEMPLATES, ProjectPaths
+from project_registry import configured_folders
+
+INDEX_CACHE_FILE = CHROMA_DIR.parent / "project_index_v3.json"
+CHUNK_FORMAT_VERSION = 2
+CHUNK_SIZE = 20
+TOP_K_CHUNKS = 4
+MAX_EXCERPT_CHARS = 3000
+INDEXED_EXTENSIONS = {".py", ".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".html", ".css", ".js"}
+DISTANCE_THRESHOLD = 400.0
 
 _project_col = None
+_project_col_lock = threading.Lock()
+
 
 def _get_project_col():
     global _project_col
-    if _project_col is None:
-        client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-        _project_col = client.get_or_create_collection(
-            name="projects_context_v2",
-            embedding_function=OllamaEmbeddings(),
-        )
-    return _project_col
+    # The watcher and the first context-enabled task can start together.
+    with _project_col_lock:
+        if _project_col is None:
+            import chromadb
+
+            client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+            _project_col = client.get_or_create_collection(
+                name="projects_context_v2",
+                embedding_function=OllamaEmbeddings(),
+            )
+        return _project_col
 
 
-# ==========================================
-# GOALS SYSTEM
-# ==========================================
-
-def detect_goals(user_input: str, goals: dict) -> list[str]:
-    """
-    Scan user input for goal keywords. Returns a list of matching goal IDs.
-    Matches longest keywords first to avoid partial matches 
-    (e.g. "exam ide" should match before "exam").
-    """
-    input_lower = user_input.lower()
-    matched = []
-
-    # Build a flat list of (keyword, goal_id) sorted by keyword length descending
-    keyword_map = []
-    for goal_id, goal_data in goals.items():
-        for kw in goal_data.get("keywords", []):
-            keyword_map.append((kw.lower(), goal_id))
-    keyword_map.sort(key=lambda x: len(x[0]), reverse=True)
-
-    for kw, goal_id in keyword_map:
-        if kw in input_lower and goal_id not in matched:
-            matched.append(goal_id)
-
-    return matched
+def _line_chunks(lines, start, end, width):
+    """Yield nonblank slices with inclusive, one-based source coordinates."""
+    for offset in range(start, end, width):
+        first, last = offset, min(offset + width, end)
+        while first < last and not lines[first].strip():
+            first += 1
+        while first < last and not lines[last - 1].strip():
+            last -= 1
+        if first < last:
+            yield "\n".join(lines[first:last]), first + 1, last
 
 
-def get_goal_profile(goal_id: str, goals: dict) -> str:
-    """Read the profile.md for a given goal. Returns empty string if not found."""
-    goal_data = goals.get(goal_id, {})
-    profile_path = goal_data.get("profile", "")
-    if not profile_path:
-        return ""
-    
-    full_path = (BASE_DIR / profile_path).resolve()
-    if full_path.is_relative_to(BASE_DIR / "knowledge") and full_path.is_file():
-        return full_path.read_text(encoding="utf-8").strip()
-    return ""
-
-
-def get_goal_folders(goal_id: str, goals: dict) -> list[str]:
-    """Get the folder paths for a given goal."""
-    return goals.get(goal_id, {}).get("folders", [])
-
-
-# ==========================================
-# LEGACY COMPAT (kept for imports that still use these)
-# ==========================================
-
-def load_projects() -> dict:
-    """Legacy wrapper. Returns old-style {keyword: {label: path}} dict from goals."""
-    goals = load_goals()
-    projects = {}
-    for goal_id, goal_data in goals.items():
-        keywords = goal_data.get("keywords", [goal_id])
-        folders = goal_data.get("folders", [])
-        if keywords and folders:
-            projects[keywords[0]] = {"pc": folders[0]}
-    return projects
-
-
-def detect_project(user_input: str, projects: dict) -> str | None:
-    """Legacy wrapper kept for backwards compatibility."""
-    for keyword in projects:
-        if keyword.lower() in user_input.lower():
-            return keyword
-    return None
-
-
-# ==========================================
-# INDEXING & SEMANTIC SEARCH (OPTIMIZED WITH BACKGROUND WATCHER, AST CHUNKING, & HYBRID SEARCH)
-# ==========================================
-
-def chunk_by_lines(filepath: Path) -> list[tuple[str, int, int]]:
-    """
-    Fallback line-based chunking.
-    """
-    try:
-        lines = filepath.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except Exception:
-        return []
-    
-    chunks = []
-    for i in range(0, len(lines), CHUNK_SIZE):
-        block = "\n".join(lines[i : i + CHUNK_SIZE]).strip()
-        if block:
-            chunks.append((block, i + 1, i + min(CHUNK_SIZE, len(lines) - i)))
-    return chunks
-
-
-def split_if_too_large(chunk_text: str, start_line: int, max_lines: int = CHUNK_SIZE * 2) -> list[tuple[str, int, int]]:
-    lines = chunk_text.splitlines()
-    if len(lines) <= max_lines:
-        return [(chunk_text, start_line, start_line + len(lines) - 1)]
-        
-    sub_chunks = []
-    for i in range(0, len(lines), CHUNK_SIZE):
-        block = "\n".join(lines[i : i + CHUNK_SIZE]).strip()
-        if block:
-            sub_chunks.append((block, start_line + i, start_line + i + min(CHUNK_SIZE, len(lines) - i) - 1))
-    return sub_chunks
-
-
-def chunk_python_file(filepath: Path) -> list[tuple[str, int, int]]:
-    """
-    Chunk python files using AST to identify logical blocks (functions/classes).
-    """
-    try:
-        source = filepath.read_text(encoding="utf-8", errors="ignore")
-        tree = ast.parse(source)
-    except Exception:
-        return chunk_by_lines(filepath)
-
+def chunk_python_file(filepath: Path):
+    source = filepath.read_text(encoding="utf-8", errors="ignore")
     lines = source.splitlines()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return list(_line_chunks(lines, 0, len(lines), CHUNK_SIZE))
+
     chunks = []
-    
-    # Gather top-level classes and functions
-    nodes = []
+
+    def add_block(start, end):
+        width = CHUNK_SIZE if end - start > 2 * CHUNK_SIZE else 2 * CHUNK_SIZE
+        chunks.extend(_line_chunks(lines, start, end, width))
+
+    previous = 0
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            nodes.append(node)
-            
-    nodes.sort(key=lambda x: x.lineno)
-    
-    last_end = 0
-    for node in nodes:
-        start = node.lineno - 1
-        end = getattr(node, "end_lineno", None)
-        if end is None:
-            end = len(lines)
-            
-        # If there's module-level code before this class/function, chunk it
-        if start > last_end:
-            module_chunk = "\n".join(lines[last_end:start]).strip()
-            if module_chunk:
-                chunks.extend(split_if_too_large(module_chunk, last_end + 1))
-        
-        node_chunk = "\n".join(lines[start:end]).strip()
-        if node_chunk:
-            chunks.extend(split_if_too_large(node_chunk, start + 1))
-        last_end = end
-        
-    # Catch trailing module-level code
-    if last_end < len(lines):
-        module_chunk = "\n".join(lines[last_end:]).strip()
-        if module_chunk:
-            chunks.extend(split_if_too_large(module_chunk, last_end + 1))
-                    
-    if not chunks:
-        return chunk_by_lines(filepath)
-        
+            first = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+            add_block(previous, first - 1)
+            add_block(first - 1, node.end_lineno)
+            previous = node.end_lineno
+    add_block(previous, len(lines))
     return chunks
 
 
-def chunk_non_python_file(filepath: Path) -> list[tuple[str, int, int]]:
-    """
-    Chunk non-python files (JS, CSS, HTML, MD, etc.) by grouping paragraph/blocks split by double newlines.
-    """
-    try:
-        source = filepath.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
-        return []
-        
-    lines = source.splitlines()
+def chunk_non_python_file(filepath: Path):
+    lines = filepath.read_text(encoding="utf-8", errors="ignore").splitlines()
     chunks = []
-    current_chunk = []
-    start_line = 1
-    
-    for idx, line in enumerate(lines, start=1):
-        current_chunk.append(line)
-        if (not line.strip() and len(current_chunk) >= CHUNK_SIZE) or len(current_chunk) >= CHUNK_SIZE * 2:
-            chunk_text = "\n".join(current_chunk).strip()
-            if chunk_text:
-                chunks.extend(split_if_too_large(chunk_text, start_line))
-            current_chunk = []
-            start_line = idx + 1
-            
-    if current_chunk:
-        chunk_text = "\n".join(current_chunk).strip()
-        if chunk_text:
-            chunks.extend(split_if_too_large(chunk_text, start_line))
-            
+    start = 0
+    for end, line in enumerate(lines, start=1):
+        length = end - start
+        if length == 2 * CHUNK_SIZE or (length >= CHUNK_SIZE and not line.strip()):
+            chunks.extend(_line_chunks(lines, start, end, 2 * CHUNK_SIZE))
+            start = end
+    chunks.extend(_line_chunks(lines, start, len(lines), 2 * CHUNK_SIZE))
     return chunks
 
 
@@ -230,7 +102,7 @@ def index_single_file(filepath: Path, folder: str, goal_id: str):
         if filepath.stat().st_size > 5 * 1024 * 1024:
             return
             
-        if filepath.suffix == ".py":
+        if filepath.suffix.lower() == ".py":
             chunks = chunk_python_file(filepath)
         else:
             chunks = chunk_non_python_file(filepath)
@@ -242,7 +114,7 @@ def index_single_file(filepath: Path, folder: str, goal_id: str):
         for idx, (chunk_text, start_line, end_line) in enumerate(chunks):
             label = f"# [{relative.as_posix()} lines {start_line}-{end_line}]"
             docs.append(f"{label}\n{chunk_text}")
-            meta = {"file": str_path, "folder": str(Path(folder).resolve())}
+            meta = {"file": str_path, "folder": str(root)}
             if goal_id:
                 meta["goal"] = goal_id
             metadatas.append(meta)
@@ -257,16 +129,18 @@ def index_single_file(filepath: Path, folder: str, goal_id: str):
             col.delete(ids=list(stale))
             
         return True
-    except Exception:
-        print(f"[Watcher] Could not index {filepath.name}. Check the local embedding model.")
+    except Exception as exc:
+        print(f"[Watcher] Could not index {filepath.name} ({type(exc).__name__}). Will retry.")
         return False
+
+
+def indexed_name(path):
+    return path.suffix.lower() in INDEXED_EXTENSIONS or path.name.casefold() in ENV_TEMPLATES
 
 
 def indexable(path):
     try:
-        return ((path.suffix.lower() in INDEXED_EXTENSIONS or path.name.casefold() in ENV_TEMPLATES)
-                and path.is_file()
-                and path.stat().st_size <= 5 * 1024 * 1024)
+        return indexed_name(path) and path.is_file() and path.stat().st_size <= 5 * 1024 * 1024
     except OSError:
         return False
 
@@ -276,6 +150,8 @@ def sync_all_goals(folders=None, *, stop_requested=None):
     try:
         cache = json.loads(INDEX_CACHE_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        cache = {}
+    if not isinstance(cache, dict):
         cache = {}
     current = {}
     found = set()
@@ -292,7 +168,7 @@ def sync_all_goals(folders=None, *, stop_requested=None):
             except FileNotFoundError:
                 continue
             key = json.dumps([folder, str(file)])
-            revision = [stat.st_mtime_ns, stat.st_size, goal]
+            revision = [stat.st_mtime_ns, stat.st_size, goal, CHUNK_FORMAT_VERSION]
             found.add((folder, str(file)))
             if cache.get(key) == revision or index_single_file(file, folder, goal):
                 current[key] = revision
@@ -332,15 +208,16 @@ class ProjectFileHandler(FileSystemEventHandler):
             if not value:
                 continue
             path = Path(value)
+            if not (event.is_directory or path.name == ".gitignore" or indexed_name(path)):
+                continue
             try:
                 relative = path.relative_to(self.root)
                 if ProjectPaths(self.root).resolve(relative) != path:
                     continue
             except (OSError, ValueError):
                 continue
-            if event.is_directory or path.name == ".gitignore" or path.suffix.lower() in INDEXED_EXTENSIONS:
-                self.changed.set()
-                return
+            self.changed.set()
+            return
 
 
 def _watcher_loop(stop_requested):
@@ -372,15 +249,23 @@ def _watcher_loop(stop_requested):
         observer.join()
 
 
-def start_background_watcher():
-    """Start watching projects and return a function that stops and joins the watcher."""
+def start_background_watcher(*, ready=None):
+    """Optionally wait for the desktop page, then watch until stopped."""
     stop_requested = threading.Event()
-    thread = threading.Thread(target=_watcher_loop, args=(stop_requested,),
-                              name="Voices project watcher", daemon=True)
+
+    def watch():
+        if ready is not None:
+            ready.wait()
+        if not stop_requested.is_set():
+            _watcher_loop(stop_requested)
+
+    thread = threading.Thread(target=watch, name="Voices project watcher", daemon=True)
     thread.start()
 
     def stop():
         stop_requested.set()
+        if ready is not None:
+            ready.set()  # The window may close before the first page loads.
         thread.join()
 
     return stop
@@ -415,7 +300,7 @@ def lexical_score(document: str, query: str) -> float:
     return score
 
 
-def query_hybrid_search(folders: list, query: str, goal_id: str = "", top_k: int = TOP_K_CHUNKS) -> str:
+def get_relevant_chunks(folders: list, query: str, *, top_k: int = TOP_K_CHUNKS) -> str:
     col = _get_project_col()
     folder_strings = [str(Path(f).resolve()) for f in folders]
     
@@ -497,7 +382,3 @@ def query_hybrid_search(folders: list, query: str, goal_id: str = "", top_k: int
         remaining -= cost
 
     return "\n\n".join(excerpts)
-
-
-def get_relevant_chunks(folders: list, query: str, goal_id: str = "", top_k: int = TOP_K_CHUNKS) -> str:
-    return query_hybrid_search(folders, query, goal_id, top_k)

@@ -16,12 +16,12 @@ from gemini_thinking import thinking_value
 from handoffs import NOTES_LIMIT, capture, describe
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, trim_pinned_results, user_message
-from project_paths import owned_worktree
+from project_paths import APP_DATA, owned_worktree
 from verification import verification_command
 from skills import discover, fit_result, load, pinned_start
 from task_request import render_system
 from task_runtime import charged, check_repetition, check_stall, check_token_limit, model_output
-from task_tools import APP_DATA, APPROVED, SPECS, execute, restore_file, schemas, undo_path, validate
+from task_tools import APPROVED, SPECS, execute, restore_file, schemas, undo_path, validate
 from web_fetch import MAX_REDIRECTS, TIMEOUT as FETCH_TIMEOUT, destination, fetch_hop, origin
 from worktrees import Worktrees
 
@@ -134,14 +134,22 @@ class Tasks:
         with self.transaction() as db:
             self._event(db, task, kind, payload)
 
-    def events(self, task, after):
+    def event_page(self, task, after):
+        """Read the status and the next page of events from one SQLite snapshot."""
         with self.transaction(write=False) as db:
-            self._row(db, task)
+            db.execute("BEGIN")
+            row = db.execute("SELECT status FROM tasks WHERE id = ?", (task,)).fetchone()
+            if row is None:
+                raise KeyError(task)
             rows = db.execute(
                 "SELECT id, kind, data FROM events WHERE task = ? AND id > ? ORDER BY id LIMIT 200",
                 (task, after),
             ).fetchall()
-        return [{"id": row["id"], "kind": row["kind"], "data": json.loads(row["data"])} for row in rows]
+        events = [{"id": event["id"], "kind": event["kind"], "data": json.loads(event["data"])} for event in rows]
+        return row["status"], events
+
+    def events(self, task, after):
+        return self.event_page(task, after)[1]
 
     def _summary(self, row, db):
         data = json.loads(row["data"])
@@ -228,6 +236,57 @@ class Tasks:
     def list(self):
         with self.transaction(write=False) as db:
             return [self._summary(row, db) for row in db.execute("SELECT * FROM tasks ORDER BY created DESC")]
+
+    def conversations(self, offset=0, query="", projects=None):
+        """Page the conversation index before reading any task JSON."""
+        if not 0 <= offset <= 2**63 - 1:
+            raise ValueError("Invalid history offset.")
+        page_size = 30
+        query = query.strip().casefold()
+        with self.transaction(write=False) as db:
+            # Searching is opt-in. A match in any turn keeps the entire conversation.
+            where = ""
+            if query:
+                def matches(prompt, project):
+                    label = (projects or {}).get(project) or Path(project or "").name
+                    return query in prompt.casefold() or query in label.replace("_", " ").casefold()
+
+                db.create_function("matches_chat", 2, matches)
+                where = """WHERE conversation IN (
+                    SELECT conversation FROM tasks
+                    WHERE matches_chat(json_extract(data, '$.prompt'), json_extract(data, '$.project'))
+                )"""
+
+            rows = db.execute(f"""
+                WITH recent AS (
+                    SELECT conversation, count(*) AS turns, max(created) AS latest
+                    FROM tasks {where}
+                    GROUP BY conversation
+                    ORDER BY latest DESC, conversation
+                    LIMIT ? OFFSET ?
+                )
+                SELECT r.conversation, r.turns, last.id, last.status, last.updated,
+                       json_extract(last.data, '$.project') AS project,
+                       substr(json_extract(first.data, '$.prompt'), 1, 72) AS title
+                FROM recent r
+                JOIN tasks first ON first.rowid = (
+                    SELECT rowid FROM tasks WHERE conversation = r.conversation
+                    ORDER BY created, rowid LIMIT 1
+                )
+                JOIN tasks last ON last.rowid = (
+                    SELECT rowid FROM tasks WHERE conversation = r.conversation
+                    ORDER BY created DESC, rowid DESC LIMIT 1
+                )
+                ORDER BY r.latest DESC, r.conversation
+            """, (page_size + 1, offset)).fetchall()
+        return {"items": [dict(row) for row in rows[:page_size]], "more": len(rows) > page_size}
+
+    def conversation_turns(self, conversation):
+        with self.transaction(write=False) as db:
+            return [dict(row) for row in db.execute("""
+                SELECT id, status, substr(json_extract(data, '$.prompt'), 1, 60) AS prompt
+                FROM tasks WHERE conversation = ? ORDER BY created, rowid
+            """, (conversation,))]
 
     def project_note(self, project):
         with self.transaction(write=False) as db:
@@ -642,8 +701,7 @@ class Tasks:
             from context import get_relevant_chunks
 
             try:
-                goal = data.get("goal")
-                excerpts = get_relevant_chunks([str(root)], data["prompt"], goal_id=goal or "")
+                excerpts = get_relevant_chunks([str(root)], data["prompt"])
                 if excerpts:
                     data["system"] += (
                         "\n\nIndexed excerpts (search hints). Verify relevant code in the current file "

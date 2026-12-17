@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from server import create_app
-from web_test_support import launch_token
+from test_support import launch_token
 
 
 class ServerSecurityTests(unittest.TestCase):

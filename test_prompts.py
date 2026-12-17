@@ -1,5 +1,4 @@
 import json
-import os
 import shutil
 import subprocess
 import tempfile
@@ -12,7 +11,7 @@ from unittest.mock import patch
 from prompts import build_system_prompt, project_instructions, project_top
 from providers import ModelTurn
 from server import create_app
-from web_test_support import web_client
+from test_support import mock_environment, web_client
 from task_tools import validate
 
 
@@ -93,8 +92,8 @@ class PromptTests(unittest.TestCase):
                   "provider": "ollama", "model": "mock", "prompt": "Plan the task."}
         with patch("server.project_options", return_value={str(self.root): "test"}), patch(
             "server.build_system_prompt", return_value="stable prompt"
-        ) as builder, patch("tasks.request_turn", side_effect=[first, final]) as model, patch.dict(
-            os.environ, {"VOICES_MAX_ROUNDS": "1"}
+        ) as builder, patch("tasks.request_turn", side_effect=[first, final]) as model, mock_environment(
+            {"VOICES_MAX_ROUNDS": "1"}
         ):
             self.assertEqual(client.post("/api/tasks", json=config).status_code, 202)
             self.wait(client, url, "interrupted")

@@ -22,7 +22,7 @@ from edit_tools import apply_edit, apply_unified_diff, normalize_newlines
 from git_tools import git_result
 from search_tools import glob_result, grep_result
 from process_tools import scrub_environment
-from project_paths import APP_DATA, ProjectPaths, resolve_path
+from project_paths import ProjectPaths, resolve_path
 from skills import SKILL_FILE
 from task_runtime import CommandOutput
 from tool_registry import Param, ToolSpec, normalize_object

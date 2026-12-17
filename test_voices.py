@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import subprocess
@@ -10,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 from providers import ModelTurn, request_turn, tool_messages, user_message
 from server import create_app
-from web_test_support import web_client
+from test_support import mock_environment, web_client
 from task_tools import digest
 from tasks import Tasks
 
@@ -163,10 +164,10 @@ class VoicesTests(unittest.TestCase):
         self.assertIn("file changed since", self.client.get(url + "/events").get_data(as_text=True))
 
     def test_local_startup_without_gemini_key(self):
-        with patch.dict("os.environ", {"GEMINI_API_KEY": ""}):
+        with mock_environment({"GEMINI_API_KEY": ""}):
             with self.client.get("/") as response:
                 self.assertEqual(response.status_code, 200)
-            with patch("server.project_options", return_value={}), patch("server.model_catalog", return_value={}):
+            with patch("server.project_options", return_value={}), patch("providers._local_models", return_value=[]):
                 self.assertFalse(self.client.get("/api/options").get_json()["gemini_configured"])
 
     def test_gemini_round_preserves_native_tool_metadata(self):
@@ -184,7 +185,7 @@ class VoicesTests(unittest.TestCase):
         transport.__enter__.return_value = transport
         transport.models.generate_content_stream.side_effect = [iter([first]), iter([second])]
         messages = [user_message("gemini", "Read sample.txt")]
-        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch(
+        with mock_environment({"GEMINI_API_KEY": "test-key"}), patch(
             "google.genai.Client", return_value=transport
         ):
             turn = request_turn("gemini", "fake", "system", messages, [], MagicMock(), MagicMock(), 1024)
@@ -231,7 +232,7 @@ class VoicesTests(unittest.TestCase):
             iter([response("Last reply")]),
         ]
         conversation = str(uuid.uuid4())
-        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch(
+        with mock_environment({"GEMINI_API_KEY": "test-key"}), patch(
             "server.model_catalog", return_value={"gemini": ["model"]}
         ), patch(
             "providers._gemini_model_limits", return_value=(None, None, None)
@@ -288,7 +289,7 @@ class VoicesTests(unittest.TestCase):
             ))])]),
         ]
         conversation = str(uuid.uuid4())
-        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch(
+        with mock_environment({"GEMINI_API_KEY": "test-key"}), patch(
             "server.model_catalog", return_value={"gemini": ["model"]}
         ), patch("google.genai.Client", return_value=transport), patch("providers._wait_for_flex_retry"):
             url = self.start(conversation=conversation, provider="gemini", prompt="Failed", flex=True)
@@ -382,7 +383,7 @@ class VoicesTests(unittest.TestCase):
             "server.build_system_prompt", return_value="system"
         ):
             self.wait_for(self.start(conversation=conversation, prompt="prior " * 200), "completed")
-            with patch.dict("os.environ", {"VOICES_MAX_CONTEXT_CHARS": "800"}):
+            with mock_environment({"VOICES_MAX_CONTEXT_CHARS": "800"}):
                 self.wait_for(self.start(conversation=conversation), "completed")
         messages = model.call_args.args[3]
         self.assertEqual([message["role"] for message in messages], ["user", "assistant", "tool"])
@@ -410,6 +411,39 @@ class VoicesTests(unittest.TestCase):
 
         self.assertEqual(excerpts, first + "\n\n" + last)
 
+    def test_image_upload_streams_an_ollama_iterator(self):
+        def chunks():
+            yield {"message": {"content": "First "}}
+            yield {"message": {"content": "second"}}
+
+        with patch("vision.text_reader.ollama.Client") as client:
+            client.return_value.chat.return_value = chunks()
+            with self.client.post("/upload_image", data={"file": (io.BytesIO(b"image"), "test.png")}) as response:
+                self.assertEqual(response.get_data(as_text=True), "First second")
+            message, = client.return_value.chat.call_args.kwargs["messages"]
+            self.assertEqual(message["images"], [b"image"])
+
+    def test_event_stream_drains_a_burst_at_completion_and_honors_reconnect(self):
+        store = Tasks(self.root / "tasks.sqlite3")
+        task = str(uuid.uuid4())
+        with patch.object(store, "_launch"):
+            store.create(task, task, {"project": "", "provider": "ollama", "model": "fixture",
+                                      "mode": "read", "prompt": "fixture"})
+        url = f"/api/tasks/{task}/events"
+        with self.client.get(url) as response:
+            with store.transaction() as db:
+                store._status(db, task, "running")
+                for i in range(405):
+                    store._event(db, task, "text", {"text": str(i)})
+                store._status(db, task, "completed")
+            stream = response.get_data(as_text=True)
+        ids = [int(line[4:]) for line in stream.splitlines() if line.startswith("id: ")]
+        self.assertEqual(len(ids), 408)
+        self.assertEqual(ids, sorted(set(ids)))
+        self.assertTrue(stream.endswith("event: end\ndata: {}\n\n"))
+        tail = self.client.get(url, headers={"Last-Event-ID": str(ids[-3])}).get_data(as_text=True)
+        self.assertEqual([int(line[4:]) for line in tail.splitlines() if line.startswith("id: ")], ids[-2:])
+
     def test_reindex_keeps_previous_entries_on_failure_and_removes_deleted_files(self):
         from context import sync_all_goals
 
@@ -425,6 +459,9 @@ class VoicesTests(unittest.TestCase):
             self.assertFalse(sync_all_goals({str(self.root): "original"}))
             index.delete.assert_not_called()
             index.upsert.side_effect = None
+            with patch("context.chunk_non_python_file", side_effect=PermissionError):
+                self.assertFalse(sync_all_goals({str(self.root): "updated"}))
+            index.delete.assert_not_called()
             self.assertTrue(sync_all_goals({str(self.root): "updated"}))
             self.assertEqual(index.upsert.call_args.kwargs["metadatas"][0]["goal"], "updated")
             self.assertIn("sample.txt lines 1-1", index.upsert.call_args.kwargs["documents"][0])

@@ -12,8 +12,9 @@ from command_policy import Permissions, evaluate, risk_flags, suggest_rule, toke
 from process_tools import scrub_environment
 from providers import ModelTurn
 from server import create_app
-from web_test_support import web_client
-from task_tools import APP_DATA, execute, validate
+from test_support import mock_environment, web_client
+from project_paths import APP_DATA
+from task_tools import execute, validate
 
 
 class PolicyTests(unittest.TestCase):
@@ -70,10 +71,10 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(len(json.loads(path.read_text())["projects"][store._key(directory)]["allow"]), 11)
 
     def test_environment_and_private_store_guard(self):
-        with patch.dict(os.environ, {"PATH": "path", "GEMINI_API_KEY": "test", "GITHUB_TOKEN": "test",
-                                    "AWS_SECRET_ACCESS_KEY": "test", "NPM_CONFIG_TOKEN": "test",
-                                    "NODE_OPTIONS": "test", "VOICES_ENV_PASSTHROUGH": "VOICE_CUSTOM,GITHUB_TOKEN",
-                                    "VOICE_CUSTOM": "ok"}, clear=True):
+        with mock_environment({"PATH": "path", "GEMINI_API_KEY": "test", "GITHUB_TOKEN": "test",
+                               "AWS_SECRET_ACCESS_KEY": "test", "NPM_CONFIG_TOKEN": "test",
+                               "NODE_OPTIONS": "test", "VOICES_ENV_PASSTHROUGH": "VOICE_CUSTOM,GITHUB_TOKEN",
+                               "VOICE_CUSTOM": "ok"}, clear=True):
             self.assertEqual(scrub_environment(), {"PATH": "path", "VOICE_CUSTOM": "ok"})
         with self.assertRaisesRegex(ValueError, "application data"):
             validate(APP_DATA, "read", "read_file", {"path": "memory/permissions.json"})

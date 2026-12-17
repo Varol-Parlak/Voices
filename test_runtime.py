@@ -15,20 +15,21 @@ from limits import LimitReached, Limits
 from providers import ModelTurn, clear_tool_results, request_turn, tool_messages, user_message
 from task_runtime import CommandOutput, check_repetition, check_stall, fit_context, model_output
 from tasks import Tasks
+from test_support import mock_environment
 
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
-        environment = patch.dict("os.environ", {}, clear=True)
+        environment = mock_environment({}, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
 
     def test_settings_overrides_and_clamping(self):
-        with patch.dict("os.environ", {"VOICES_MAX_CONTEXT_CHARS": "12000", "VOICES_MAX_OUTPUT_TOKENS": "99999",
-                                       "VOICES_GEMINI_THINKING": "0"}):
+        with mock_environment({"VOICES_MAX_CONTEXT_CHARS": "12000", "VOICES_MAX_OUTPUT_TOKENS": "99999",
+                               "VOICES_GEMINI_THINKING": "0"}):
             limits = Limits.load("gemini", 100_000, 8192)
         self.assertEqual((limits.context, limits.output, limits.rounds, limits.thinking), (3000, 8192, 100, 0))
-        with patch.dict("os.environ", {"VOICES_OLLAMA_NUM_CTX": "8192", "VOICES_CONTEXT_TOKENS": "16000"}):
+        with mock_environment({"VOICES_OLLAMA_NUM_CTX": "8192", "VOICES_CONTEXT_TOKENS": "16000"}):
             limits = Limits.load("ollama")
         self.assertEqual((limits.context, limits.ollama_ctx, limits.output), (8192, 8192, 4096))
 
@@ -167,7 +168,7 @@ class RuntimeTests(unittest.TestCase):
             root = Path(directory).resolve()
             store = Tasks(root / "tasks.sqlite3")
             for env in ({"VOICES_MAX_ROUNDS": "1"}, {"VOICES_MAX_TOTAL_TOKENS": "10"}):
-                with self.subTest(env=env), patch.dict("os.environ", env):
+                with self.subTest(env=env), mock_environment(env):
                     call = {"name": "list_files", "arguments": {"path": "."}}
                     tool = ModelTurn({"role": "assistant", "tool_calls": [{"function": call}]},
                                      [call], {"input": 12, "cached": 2, "output": 5})

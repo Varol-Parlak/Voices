@@ -1,7 +1,6 @@
 """End-to-end HTTP smoke test with a scripted model and real Git/commands."""
 
 import json
-import os
 import shutil
 import subprocess
 import tempfile
@@ -18,7 +17,7 @@ from werkzeug.serving import make_server
 
 from providers import ModelTurn
 from server import create_app
-from web_test_support import launch_token, web_client
+from test_support import mock_environment, launch_token, web_client
 
 
 @unittest.skipUnless(shutil.which("git"), "Git unavailable")
@@ -131,8 +130,8 @@ class HarnessSmokeTests(unittest.TestCase):
 
         with patch("server.project_options", return_value={str(project): "fixture"}), patch(
             "tasks.request_turn", side_effect=model
-        ), patch.dict(os.environ, {"VOICES_MAX_ROUNDS": "100", "VOICES_MAX_TOTAL_TOKENS": "0",
-                                  "VOICES_MAX_CONTEXT_CHARS": "", "VOICES_OLLAMA_NUM_CTX": "16384"}):
+        ), mock_environment({"VOICES_MAX_ROUNDS": "100", "VOICES_MAX_TOTAL_TOKENS": "0",
+                             "VOICES_MAX_CONTEXT_CHARS": "", "VOICES_OLLAMA_NUM_CTX": "16384"}):
             self.assertIn("commandRulesDialog", request("/"))
             request("/api/tasks", {"id": task, "conversation": task, "project": str(project),
                                    "provider": "ollama", "model": "fixture", "mode": "edit", "prompt": "Edit"})

@@ -1,4 +1,4 @@
-﻿# Voices
+# Voices
 
 Voices is a local web app for chat and coding tasks. It uses Ollama on your computer by default. You can also select Gemini for model responses.
 
@@ -86,7 +86,9 @@ Shell commands start in the task's execution folder and run with your account pe
 
 For project tasks, Voices reads `AGENTS.md` from the Git root down to the selected folder. At each level it falls back to `GEMINI.md`, then `CLAUDE.md`. Closer instructions take precedence over parent instructions. User requests and built-in permission checks take precedence over project instructions. The task plan updates in place as work advances.
 
-The sidebar groups saved tasks by conversation. **New chat** starts another conversation. The local task database is `memory/tasks.sqlite3`. The project index is under `memory/chroma`.
+Voices opens with the new-chat composer centered. The sidebar loads 30 recent conversation previews at a time. Use **Show older chats** or search across saved prompts and project names. Expand a conversation to see its turns, then select a turn to load its messages and activity. **New chat** starts another conversation. Refreshing the page reconnects to an active task.
+
+The local task database is `memory/tasks.sqlite3`. The project index is under `memory/chroma`.
 
 For a supported Gemini model, turn on **Flex (50% off)** next to the model picker to use Google's discounted inference tier. The browser tab remembers the toggle, and each new task uses the setting at send time. You can change it between turns in the same conversation. Voices allows up to 15 minutes per Flex attempt and retries HTTP 429 and 503 up to four times on Flex. Time spent on Flex requests and retry waits is excluded from the task's normal execution budget.
 
@@ -169,8 +171,6 @@ node --check templates/scripts.js
 ```
 
 The tests and scripted evals run without Ollama or Gemini credentials. Keep Git on PATH for the Git-backed tests and evals. The HTTP smoke test exercises real Git and test commands against a temporary fixture, using a free local port when available and Flask's test client in restricted environments. The JavaScript syntax check requires Node.js.
-
-If Git reports `missing config value GIT_CONFIG_VALUE_0` during test discovery, rerun affected tests by name in a fresh Python process with `.\.venv\Scripts\python.exe -m unittest -v module.Class.test_name`.
 
 ## Run from the terminal
 

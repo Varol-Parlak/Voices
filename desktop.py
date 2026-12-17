@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -71,7 +72,20 @@ def serve_locally(app):
         thread.join()
 
 
+def center_window(window):
+    """Position the native window on the launch monitor before its first paint."""
+    from System.Windows.Forms import Cursor, FormStartPosition, Screen
+
+    form = window.native
+    area = Screen.FromPoint(Cursor.Position).WorkingArea
+    width, height = min(form.Width, area.Width), min(form.Height, area.Height)
+    form.StartPosition = FormStartPosition.Manual
+    form.SetBounds(area.Left + (area.Width - width) // 2, area.Top + (area.Height - height) // 2,
+                   width, height)
+
+
 def run_desktop():
+    started = time.perf_counter()
     if sys.platform != "win32":
         raise RuntimeError("The Voices desktop launcher requires Windows.")
 
@@ -91,9 +105,18 @@ def run_desktop():
 
         with ExitStack() as cleanup:
             app = create_app()
-            cleanup.callback(start_background_watcher())
             url = cleanup.enter_context(serve_locally(app))
             window = webview.create_window("Voices", url, width=1200, height=700, min_size=(900, 600))
+            window.events.before_show += center_window
+            ready = threading.Event()
+
+            def page_loaded():
+                if not ready.is_set():
+                    logger.info("Voices page loaded in %.2fs", time.perf_counter() - started)
+                    ready.set()
+
+            window.events.loaded += page_loaded
+            cleanup.callback(start_background_watcher(ready=ready))
 
             def pick_project_folder():
                 if window.get_current_url() not in (url, url + "index.html"):

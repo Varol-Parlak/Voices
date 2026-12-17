@@ -39,13 +39,14 @@ const voiceDescriptions = {
 const pendingSubmission = "voices-pending-submission";
 const flexPreference = "voices-gemini-flex";
 
-let conversation = sessionStorage.getItem("voices-conversation") || crypto.randomUUID();
+let conversation = crypto.randomUUID();
 let taskId = null;
 let viewedTask = null;
 let source = null;
 let answerWrap = null;
 let answerRaw = "";
 let renderPending = false;
+let scrollPending = false;
 let approval = null;
 let commandOutput = null;
 let planWidget = null;
@@ -53,12 +54,15 @@ let options = null;
 let busy = false;
 let currentStatus = "";
 let flexWaitMessage = "";
-let allTasks = [];
+let conversations = null;
+let moreHistory = false;
+let historyRequest = 0;
+let searchTimer;
 let searchQuery = "";
 let attachedFile = null;
 let attachmentUrl = null;
 let uploadAbort = null;
-const expandedConvs = new Set();
+const expandedConvs = new Map();
 
 const state = {
   provider: "ollama",
@@ -531,6 +535,9 @@ function toggleMenu(btnId, menuId) {
 
   menu.hidden = false;
   btn.setAttribute("aria-expanded", "true");
+  menu.style.maxHeight = "";
+  const available = btn.getBoundingClientRect().top - 20;
+  if (menu.offsetHeight > available) menu.style.maxHeight = `${Math.max(80, available)}px`;
   menu.style.transform = "";
   const rect = menu.getBoundingClientRect();
   if (rect.right > window.innerWidth - 12) {
@@ -544,7 +551,9 @@ async function loadOptions() {
   const refreshBtn = byId("refreshOptions");
   refreshBtn.classList.add("is-spinning");
   try {
+    const initial = !options;
     options = await api("/api/options");
+    if (initial && viewedTask) selectTaskOptions(viewedTask);
     if (state.project && !Object.hasOwn(options.projects, state.project)) {
       state.project = "";
       if (state.mode === "edit") state.mode = "read";
@@ -825,7 +834,12 @@ function renderMarkdown(text) {
 }
 
 function scrollToBottom() {
-  chatArea.scrollTop = chatArea.scrollHeight;
+  if (scrollPending) return;
+  scrollPending = true;
+  requestAnimationFrame(() => {
+    scrollPending = false;
+    chatArea.scrollTop = chatArea.scrollHeight;
+  });
 }
 
 function addUserMessage(text) {
@@ -881,7 +895,7 @@ function scheduleAnswerRender() {
 }
 
 function flushAnswerRender() {
-  if (!answerWrap) return;
+  if (!answerWrap || answerWrap.dataset.raw === answerRaw) return;
   const body = answerWrap.querySelector(".msg-ai");
   answerWrap.dataset.raw = answerRaw;
   body.replaceChildren(renderMarkdown(answerRaw));
@@ -1190,9 +1204,20 @@ function applyTaskEvent(kind, data, id) {
         approval = null;
       }
       if (terminal.has(data.status)) {
+        if (terminal.has(viewedTask?.status)) {
+          // A saved task already includes its final controls. Replaying its
+          // events must not re-fetch the task and the entire sidebar.
+          updateUndoControls(viewedTask);
+          break;
+        }
         run(async () => {
           const task = await api(`/api/tasks/${id}`);
-          if (taskId === id) updateUndoControls(task);
+          if (taskId === id) {
+            viewedTask = task;
+            if (terminal.has(task.status)) sessionStorage.removeItem("voices-task");
+            updateUndoControls(task);
+          }
+          expandedConvs.delete(task.conversation);
           await refreshTasks();
         });
       }
@@ -1246,30 +1271,32 @@ function applyTaskEvent(kind, data, id) {
   scrollToBottom();
 }
 
-async function openTask(id) {
+function selectTaskOptions(task) {
+  state.provider = task.provider;
+  const list = options.models[state.provider] || [];
+  state.model = list.includes(task.model) ? task.model : (list[0] || task.model);
+  state.project = Object.hasOwn(options.projects, task.project) ? task.project : "";
+  state.mode = state.project ? (task.mode || "read") : "read";
+  state.voice = (task.voice && options.voices.includes(task.voice)) ? task.voice : "";
+  if (typeof task.use_context === "boolean") state.useContext = task.use_context;
+  state.exploration = task.exploration === true;
+  state.explorerModel = task.explorer_model || "";
+  state.explorerProvider = task.provider;
+}
+
+async function openTask(id, submitted = null) {
   source?.close();
   source = null;
   taskId = id;
-  const task = await api(`/api/tasks/${id}`);
+  const task = submitted || await api(`/api/tasks/${id}`);
   if (taskId !== id) return;
   viewedTask = task;
   conversation = task.conversation;
-  sessionStorage.setItem("voices-conversation", conversation);
-  sessionStorage.setItem("voices-task", id);
+  if (terminal.has(task.status)) sessionStorage.removeItem("voices-task");
+  else sessionStorage.setItem("voices-task", id);
 
   if (options) {
-    state.provider = task.provider;
-    const list = options.models[state.provider] || [];
-    state.model = list.includes(task.model) ? task.model : (list[0] || task.model);
-    if (!task.project || Object.hasOwn(options.projects, task.project)) {
-      state.project = task.project;
-    }
-    state.mode = task.mode || "read";
-    state.voice = (task.voice && options.voices.includes(task.voice)) ? task.voice : "";
-    if (typeof task.use_context === "boolean") state.useContext = task.use_context;
-    state.exploration = task.exploration === true;
-    state.explorerModel = task.explorer_model || "";
-    state.explorerProvider = task.provider;
+    selectTaskOptions(task);
     syncAllMenusAndLabels();
   }
 
@@ -1289,7 +1316,7 @@ async function openTask(id) {
   source = feed;
   feed.onmessage = event => { if (source === feed) handleEvent(event, id); };
   feed.addEventListener("end", () => {
-    flushAnswerRender();
+    if (source === feed) flushAnswerRender();
     feed.close();
   });
   feed.onerror = () => {
@@ -1310,36 +1337,21 @@ function getBucketLabel(ts) {
 }
 
 function renderTasks() {
+  if (!conversations) return;
   const container = byId("savedTasks");
   container.replaceChildren();
 
-  const groups = new Map();
-  for (const task of allTasks) {
-    if (!groups.has(task.conversation)) groups.set(task.conversation, []);
-    groups.get(task.conversation).push(task);
-  }
-
-  const query = searchQuery.trim().toLowerCase();
   const buckets = new Map();
-
-  for (const tasksInChat of groups.values()) {
-    const latest = tasksInChat[0];
-    const first = tasksInChat.at(-1);
-    const matches = !query || tasksInChat.some(t =>
-      t.prompt.toLowerCase().includes(query) ||
-      projectName(t.project).toLowerCase().includes(query)
-    );
-    if (!matches) continue;
-
-    const bucket = getBucketLabel(latest.updated || latest.created || 0);
+  for (const conv of conversations) {
+    const bucket = getBucketLabel(conv.updated);
     if (!buckets.has(bucket)) buckets.set(bucket, []);
-    buckets.get(bucket).push({ latest, first, tasks: tasksInChat });
+    buckets.get(bucket).push(conv);
   }
 
   if (!buckets.size) {
     const empty = document.createElement("div");
     empty.className = "history-empty";
-    empty.textContent = query ? "No matching conversations." : "No conversations yet.";
+    empty.textContent = searchQuery.trim() ? "No matching conversations." : "No conversations yet.";
     container.append(empty);
     return;
   }
@@ -1354,10 +1366,10 @@ function renderTasks() {
     groupEl.append(heading);
 
     for (const conv of convs) {
-      const convId = conv.latest.conversation;
+      const convId = conv.conversation;
       const isCurrentConv = convId === conversation;
-      const multi = conv.tasks.length > 1;
-      const isExpanded = expandedConvs.has(convId) || (isCurrentConv && multi) || Boolean(query);
+      const multi = conv.turns > 1;
+      const isExpanded = expandedConvs.has(convId);
 
       const item = document.createElement("div");
       item.className = "conv-item";
@@ -1373,31 +1385,31 @@ function renderTasks() {
       const titleLine = document.createElement("div");
       titleLine.className = "conv-title-line";
       const dot = document.createElement("span");
-      dot.className = `status-dot ${conv.latest.status}`;
-      dot.title = statusLabel[conv.latest.status] || conv.latest.status;
+      dot.className = `status-dot ${conv.status}`;
+      dot.title = statusLabel[conv.status] || conv.status;
 
       const title = document.createElement("span");
       title.className = "conv-title";
-      title.textContent = conv.first.prompt.split("\n")[0].slice(0, 72);
+      title.textContent = conv.title.split("\n")[0] || "Conversation";
       titleLine.append(dot, title);
 
       const meta = document.createElement("div");
       meta.className = "conv-meta";
-      if (conv.latest.project) {
+      if (conv.project) {
         const proj = document.createElement("span");
         proj.className = "conv-project-pill";
-        proj.textContent = projectName(conv.latest.project);
+        proj.textContent = projectName(conv.project);
         meta.append(proj);
       }
       const timeSpan = document.createElement("span");
-      timeSpan.textContent = relativeTime(conv.latest.updated || conv.latest.created);
+      timeSpan.textContent = relativeTime(conv.updated);
       meta.append(timeSpan);
 
       rowBtn.append(titleLine, meta);
       rowBtn.addEventListener("click", () => {
-        if (multi) expandedConvs.add(convId);
         closeMobileSidebar();
-        run(() => openTask(conv.latest.id));
+        run(() => openTask(conv.id));
+        if (multi && !expandedConvs.has(convId)) run(() => expandConversation(convId));
       });
       rowWrap.append(rowBtn);
 
@@ -1409,7 +1421,7 @@ function renderTasks() {
         toggleBtn.setAttribute("aria-expanded", String(isExpanded));
         toggleBtn.title = "Toggle conversation turns";
         const count = document.createElement("span");
-        count.textContent = String(conv.tasks.length);
+        count.textContent = String(conv.turns);
         const arrow = createSvg("svg", {
           width: "11",
           height: "11",
@@ -1427,7 +1439,7 @@ function renderTasks() {
         turnsContainer.className = "conv-turns";
         turnsContainer.hidden = !isExpanded;
 
-        for (const t of [...conv.tasks].reverse()) {
+        for (const t of expandedConvs.get(convId) || []) {
           const tBtn = document.createElement("button");
           tBtn.type = "button";
           tBtn.className = "turn-row";
@@ -1448,11 +1460,8 @@ function renderTasks() {
 
         toggleBtn.addEventListener("click", event => {
           event.stopPropagation();
-          if (expandedConvs.has(convId)) expandedConvs.delete(convId);
-          else expandedConvs.add(convId);
-          const open = expandedConvs.has(convId);
-          toggleBtn.setAttribute("aria-expanded", String(open));
-          turnsContainer.hidden = !open;
+          if (expandedConvs.delete(convId)) renderTasks();
+          else run(() => expandConversation(convId));
         });
 
         rowWrap.append(toggleBtn);
@@ -1465,10 +1474,44 @@ function renderTasks() {
 
     container.append(groupEl);
   }
+
+  if (moreHistory) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "action-pill-btn";
+    more.textContent = "Show older chats";
+    more.addEventListener("click", () => run(async () => {
+      more.disabled = true;
+      try {
+        await refreshTasks(true);
+      } finally {
+        more.disabled = false;
+      }
+    }));
+    container.append(more);
+  }
 }
 
-async function refreshTasks() {
-  allTasks = await api("/api/tasks");
+async function expandConversation(id) {
+  const turns = await api(`/api/conversations/${id}/turns`);
+  expandedConvs.set(id, turns);
+  renderTasks();
+}
+
+async function refreshTasks(append = false) {
+  const request = ++historyRequest;
+  if (window.matchMedia("(max-width: 768px)").matches
+    ? !appLayout.classList.contains("mobile-sidebar-open")
+    : appLayout.classList.contains("sidebar-collapsed")) {
+    conversations = null;
+    return;
+  }
+  const params = new URLSearchParams({ offset: append ? conversations.length : 0 });
+  if (searchQuery.trim()) params.set("q", searchQuery.trim());
+  const page = await api(`/api/conversations?${params}`);
+  if (request !== historyRequest) return;
+  conversations = append ? conversations.concat(page.items) : page.items;
+  moreHistory = page.more;
   renderTasks();
 }
 
@@ -1494,7 +1537,8 @@ async function submitTask(payload) {
   }
   sessionStorage.setItem("voices-task", task.id);
   sessionStorage.removeItem(pendingSubmission);
-  await openTask(task.id);
+  expandedConvs.delete(task.conversation);
+  await openTask(task.id, task);
   await refreshTasks();
 }
 
@@ -1650,6 +1694,7 @@ byId("openSidebar").addEventListener("click", () => {
   } else {
     setDesktopCollapsed(false);
   }
+  if (!conversations) run(refreshTasks);
 });
 
 byId("sidebarBackdrop").addEventListener("click", closeMobileSidebar);
@@ -1657,6 +1702,10 @@ byId("sidebarBackdrop").addEventListener("click", closeMobileSidebar);
 if (localStorage.getItem("voices-sidebar-collapsed") === "1") {
   appLayout.classList.add("sidebar-collapsed");
 }
+
+window.matchMedia("(max-width: 768px)").addEventListener("change", event => {
+  if (!event.matches && !conversations) run(refreshTasks);
+});
 
 const commandRulesDialog = byId("commandRulesDialog");
 
@@ -2073,14 +2122,17 @@ byId("flexToggle").addEventListener("click", () => {
 historySearch.addEventListener("input", () => {
   searchQuery = historySearch.value;
   clearSearch.hidden = !searchQuery;
-  renderTasks();
+  ++historyRequest;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => run(refreshTasks), 200);
 });
 
 clearSearch.addEventListener("click", () => {
   historySearch.value = "";
   searchQuery = "";
   clearSearch.hidden = true;
-  renderTasks();
+  clearTimeout(searchTimer);
+  run(refreshTasks);
   historySearch.focus();
 });
 
@@ -2227,7 +2279,6 @@ byId("newChat").addEventListener("click", () => {
   answerWrap = null;
   answerRaw = "";
   conversation = crypto.randomUUID();
-  sessionStorage.setItem("voices-conversation", conversation);
   sessionStorage.removeItem("voices-task");
   showEmptyChat();
   updateStatus("");
@@ -2239,8 +2290,9 @@ byId("newChat").addEventListener("click", () => {
 /* Initial Boot */
 showEmptyChat();
 syncSendStopButton();
+if (window.matchMedia("(pointer: fine)").matches) msgInput.focus();
 run(async () => {
-  await Promise.all([loadOptions(), refreshTasks()]);
+  await loadOptions();
   const pending = sessionStorage.getItem(pendingSubmission);
   if (pending) {
     await submitTask(JSON.parse(pending));
@@ -2249,3 +2301,10 @@ run(async () => {
   const saved = sessionStorage.getItem("voices-task");
   if (saved) await openTask(saved);
 });
+
+// Give the new-chat screen priority and keep history off the startup path.
+const loadHistory = () => {
+  if (!historyRequest) run(refreshTasks);
+};
+if (window.requestIdleCallback) window.requestIdleCallback(loadHistory, { timeout: 500 });
+else setTimeout(loadHistory, 0);

@@ -53,6 +53,15 @@ def load_goals():
     return goals
 
 
+def get_goal_profile(goal_id):
+    profile = load_goals().get(goal_id, {}).get("profile")
+    if isinstance(profile, str) and profile:
+        path = (APP_DATA / profile).resolve()
+        if path.is_relative_to(APP_DATA / "knowledge") and path.is_file():
+            return path.read_text(encoding="utf-8").strip()
+    return ""
+
+
 def _canonical_folders(goals):
     folders = {}
     for goal, settings in goals.items():

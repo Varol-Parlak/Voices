@@ -7,11 +7,12 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
+from http.client import HTTPConnection, HTTPException
+from urllib.parse import urlsplit
 
-import httpx
-import ollama
 from dotenv import load_dotenv
-from pydantic import ValidationError
+
+from skills import PINNED_TEXT_LIMIT, pinned_start
 
 from skills import PINNED_TEXT_LIMIT, pinned_start
 
@@ -34,15 +35,26 @@ class ModelTurn:
     partial_call: bool = False
 
 
-def model_catalog():
+def _local_models():
+    # The picker only needs model names. Keep SDK initialization off the startup path.
     try:
-        local = [entry.model for entry in ollama.Client(host=OLLAMA_URL, timeout=3).list().models
-                 if entry.model and not entry.model.endswith((":cloud", "-cloud"))
-                 and "embed" not in entry.model and "minicpm" not in entry.model]
-    except (OSError, ollama.ResponseError, httpx.HTTPError):
-        local = []
-    if not local:
-        local = [DEFAULT_MODEL]
+        with closing(HTTPConnection(urlsplit(OLLAMA_URL).netloc, timeout=1)) as connection:
+            connection.request("GET", "/api/tags")
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    return []
+                data = json.load(response)
+    except (OSError, HTTPException, ValueError):
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+        return []
+    names = (entry.get("model") for entry in data["models"] if isinstance(entry, dict))
+    return [name for name in names if isinstance(name, str) and name
+            and not name.endswith((":cloud", "-cloud")) and "embed" not in name and "minicpm" not in name]
+
+
+def model_catalog():
+    local = _local_models() or [DEFAULT_MODEL]
     gemini = [name.strip() for name in os.getenv("VOICES_GEMINI_MODELS", "").split(",")
               if name.strip()]
     return {"ollama": local, "gemini": gemini if os.getenv("GEMINI_API_KEY") else []}
@@ -61,6 +73,10 @@ def request_turn(provider, model, system, messages, tools, emit, checkpoint, max
 
 def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *, num_ctx=16384, seed=None,
                  request_timeout=None):
+    import httpx
+    import ollama
+    from pydantic import ValidationError
+
     client = ollama.Client(host=OLLAMA_URL, timeout=request_timeout or 90)
     text, thinking, calls = [], [], []
     usage = None
@@ -276,6 +292,7 @@ def model_limits(provider, model):
 
 @lru_cache(maxsize=64)
 def _gemini_model_limits(model, key):
+    import httpx
     from google import genai
     from google.genai import errors, types
 

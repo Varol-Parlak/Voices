@@ -47,7 +47,7 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
                  eval_mode=False, exact_command=None, state_parent=None, on_event=lambda event: None,
                  documentation_fixture=None):
     config, system = prepare_task(
-        data, projects=(lambda: {}) if eval_mode else cli_projects,
+        data, projects=dict if eval_mode else cli_projects,
         models=model_catalog, voices=voice_options, allow_explicit_project=True,
         allow_scripted=model_request is not None,
     )
@@ -80,20 +80,20 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
         cursor, cancel_deadline = 0, None
         while True:
             try:
-                batch = tasks.events(task, cursor)
+                status, batch = tasks.event_page(task, cursor)
                 for event in batch:
                     events.append(event)
                     cursor = event["id"]
                     on_event(event)
-                summary = tasks.get(task)
-                status = summary["status"]
-                if status in TERMINAL and not tasks.events(task, cursor):
+                if status in TERMINAL:
+                    if batch:
+                        continue
                     break
                 if cancel_deadline and time.monotonic() >= cancel_deadline:
                     status = "cancelled"
                     break
                 if status == "waiting" and cancel_deadline is None:
-                    action = summary["approval"]
+                    action = tasks.get(task)["approval"]
                     approved = bool(eval_mode and documentation_fixture and action["call"]["name"] == "web_fetch"
                                     and action.get("fetch_url") == documentation_fixture[0])
                     tasks.decide(task, action["id"], approved)
@@ -104,6 +104,7 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
                     status = "cancelled"
                     break
                 cancel_deadline = time.monotonic() + 5
+        summary = tasks.get(task)
         answer = tasks.answer(task)
     return {"schema_version": 1, "task": task, "status": status, "provider": config["provider"],
             "model": config["model"], "tier": "flex" if config["flex"] else "standard",

@@ -55,18 +55,26 @@ def bounded_process(argv, *, env, limit, checkpoint, timeout=15, stdin=subproces
         threading.Thread(target=pump, daemon=True).start()
         data = bytearray()
         end = time.monotonic() + timeout
+        eof = False
         try:
             while True:
                 checkpoint()
                 remaining = end - time.monotonic()
                 if remaining <= 0:
                     raise ProcessTimeout("The program exceeded its time limit.")
+                interval = min(0.1, remaining)
+                if eof:
+                    try:
+                        return bytes(data), False, process.wait(timeout=interval)
+                    except subprocess.TimeoutExpired:
+                        continue
                 try:
-                    chunk = chunks.get(timeout=min(0.1, remaining))
+                    chunk = chunks.get(timeout=interval)
                 except queue.Empty:
                     continue
                 if not chunk:
-                    return bytes(data), False, process.wait(timeout=max(0.1, remaining))
+                    eof = True
+                    continue
                 if len(data) + len(chunk) > limit:
                     data.extend(chunk[:limit - len(data)])
                     return bytes(data), True, None

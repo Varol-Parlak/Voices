@@ -8,10 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from context import get_relevant_chunks
+from watchdog.events import FileModifiedEvent
+
+from context import ProjectFileHandler, chunk_non_python_file, chunk_python_file, get_relevant_chunks
 from project_paths import APP_DATA
 from server import create_app
-from web_test_support import web_client
+from test_support import web_client
 from task_tools import execute
 
 
@@ -32,6 +34,29 @@ class ProjectTests(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, timeout=15)
+
+    def test_index_excerpts_reproduce_their_source_lines(self):
+        python = self.write("source.py", "\n\n@cached\ndef first():\n    return 1\n\n\nDEFAULT = 2\n")
+        self.assertEqual(chunk_python_file(python), [
+            ("@cached\ndef first():\n    return 1", 3, 5), ("DEFAULT = 2", 8, 8),
+        ])
+        source = "\n\n" + "  value\n" * 48 + "\n"
+        for name, chunk in (("broken.py", chunk_python_file), ("notes.md", chunk_non_python_file)):
+            lines = source.splitlines()
+            excerpts = chunk(self.write(name, source))
+            self.assertGreater(len(excerpts), 1)
+            for text, first, last in excerpts:
+                self.assertEqual(text, "\n".join(lines[first - 1:last]))
+            self.assertEqual(sum(last - first + 1 for _, first, last in excerpts), 48)
+
+    def test_watcher_notices_environment_templates_and_skips_unindexed_files(self):
+        changed = MagicMock()
+        handler = ProjectFileHandler(self.root, changed)
+        with patch("context.ProjectPaths") as paths:
+            handler.on_any_event(FileModifiedEvent(str(self.root / "noise.bin")))
+            paths.assert_not_called()
+        handler.on_any_event(FileModifiedEvent(str(self.write(".env.example", "PORT=5500"))))
+        changed.set.assert_called_once_with()
 
     @unittest.skipUnless(shutil.which("git"), "Git unavailable")
     def test_same_visibility_for_file_tools_git_and_old_index(self):
@@ -132,7 +157,7 @@ class ProjectTests(unittest.TestCase):
             return create_app(self.root / "tasks.sqlite3")
 
         with patch("project_registry.GOALS_FILE", registry), patch("project_registry.PROJECTS_FILE", old), patch(
-            "server.model_catalog", return_value={}
+            "providers._local_models", return_value=[]
         ):
             application = app()
 

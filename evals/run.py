@@ -154,9 +154,15 @@ def main(argv=None):
     if args.explorer_model and args.exploration != "on":
         parser.error("Specify --exploration on to select an explorer model.")
     defaults = EXPLORER_CASES if args.exploration else CASES
-    cases = list(dict.fromkeys(args.case or (case for case in defaults if not live or case != "documentation-lookup")))
-    if live and "documentation-lookup" in cases:
-        parser.error("The documentation lookup is a scripted fixture.")
+    unavailable = {}
+    if live:
+        unavailable["documentation-lookup"] = "The documentation lookup is a scripted fixture."
+        if not args.trust_project_code:
+            unavailable["test-fix-retest"] = "The live test-fix-retest case requires --trust-project-code."
+    cases = list(dict.fromkeys(args.case or [case for case in defaults if case not in unavailable]))
+    for case in cases:
+        if case in unavailable:
+            parser.error(unavailable[case])
     settings = {"provider": args.provider, "model": args.model or "replay-v1", "tier": args.tier,
                 "seed": args.seed, "max_total_tokens": args.max_total_tokens, "timeout": args.timeout,
                 "trust_project_code": args.trust_project_code, "exploration": args.exploration,

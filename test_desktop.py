@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,6 +18,19 @@ from desktop import desktop_instance, serve_locally
 
 
 class DesktopTests(unittest.TestCase):
+    def test_startup_does_not_load_index_or_inference_sdks(self):
+        # Use a fresh interpreter so imports from other tests cannot mask a regression.
+        subprocess.run([sys.executable, "-c", """
+import sys
+from unittest.mock import patch
+import context, desktop, server
+with patch("providers.HTTPConnection", side_effect=OSError):
+    server.model_catalog()
+assert "chromadb" not in sys.modules
+assert "ollama" not in sys.modules
+assert "httpx" not in sys.modules
+"""], cwd=Path(__file__).parent, check=True, timeout=30)
+
     def test_waitress_serves_concurrent_requests_and_closes_open_stream(self):
         app = Flask(__name__)
         stream_closed = threading.Event()
@@ -71,6 +85,24 @@ class DesktopTests(unittest.TestCase):
             observer.return_value.start.assert_called_once_with()
             observer.return_value.stop.assert_called_once_with()
             observer.return_value.join.assert_called_once_with()
+
+    def test_desktop_watcher_waits_for_page_and_can_stop_before_load(self):
+        started = threading.Event()
+        with patch("context._watcher_loop", side_effect=lambda stop: started.set()) as watch:
+            stop = start_background_watcher(ready=threading.Event())
+            stop()
+            watch.assert_not_called()
+
+            ready = threading.Event()
+            stop = start_background_watcher(ready=ready)
+            try:
+                self.assertFalse(started.is_set())
+                ready.set()
+                self.assertTrue(started.wait(3))
+                ready.set()
+            finally:
+                stop()
+            watch.assert_called_once()
 
     @unittest.skipUnless(sys.platform == "win32", "requires a Windows mutex")
     def test_rejects_second_instance_per_checkout_and_allows_relaunch(self):

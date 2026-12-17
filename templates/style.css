@@ -246,6 +246,12 @@ button:disabled {
   font-size: 12.5px;
 }
 
+.history-list > .action-pill-btn {
+  align-self: center;
+  flex-shrink: 0;
+  margin-bottom: 8px;
+}
+
 .history-group {
   display: flex;
   flex-direction: column;
@@ -297,6 +303,7 @@ button:disabled {
 
 .conv-title-line {
   display: flex;
+  width: 100%;
   align-items: center;
   gap: 7px;
   min-width: 0;
@@ -521,6 +528,23 @@ button:disabled {
 }
 
 /* Empty Welcome State */
+.main:has(.welcome-hero) {
+  grid-template-rows: auto minmax(0, 1fr) minmax(0, max-content) auto minmax(0, 1fr);
+}
+
+.main:has(.welcome-hero) .chat-area {
+  grid-row: 3;
+  padding-block: 0 20px;
+}
+
+.main:has(.welcome-hero) .input-bar {
+  grid-row: 4;
+}
+
+.main:has(.welcome-hero) .popover-menu {
+  max-height: min(320px, 40dvh);
+}
+
 .welcome-hero {
   display: flex;
   flex-direction: column;
@@ -529,7 +553,11 @@ button:disabled {
   gap: 12px;
   text-align: center;
   margin: auto;
-  padding: 24px 8px;
+  padding: 0 8px;
+}
+
+@media (max-height: 500px) {
+  .main:has(.welcome-hero) .chat-area { display: none; }
 }
 
 .welcome-hero h1 {

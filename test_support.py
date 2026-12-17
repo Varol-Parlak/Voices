@@ -1,6 +1,13 @@
-"""Open a Flask test client with the same launch token as the browser."""
+"""Shared fixtures for Voices tests."""
 
+import os
 import re
+from unittest.mock import patch
+
+
+def mock_environment(values, *, clear=False):
+    # Restoring os.environ in place loses inherited empty variables on Windows.
+    return patch("os.environ", dict(values) if clear else {**os.environ, **values})
 
 
 def launch_token(html):
