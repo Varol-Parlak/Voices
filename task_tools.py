@@ -127,6 +127,15 @@ SPECS = {spec.name: spec for spec in (
         "explanation": Param("string", "Optional reason for the update.", required=False, max_length=1000),
     }, PROJECT_MODES),
     # Read mode stays shell-free because there is no OS sandbox.
+    ToolSpec("start_process", "Start a bounded background command after approval. Stop it when done.", {
+        "command": Param("string","Exact command",min_length=1,max_length=8000),
+        "timeout": Param("integer","Seconds",minimum=1,maximum=3600,required=False,default=600),
+    }, EDIT_MODE),
+    ToolSpec("process_control","Inspect, stop or send one line to a process in this conversation.",{
+        "session": Param("string","Session ID",max_length=64),
+        "operation": Param("string","Action",enum=("poll","input","stop")),
+        "text": Param("string","Line to send",required=False,default="",max_length=1000),
+    }, EDIT_MODE),
     ToolSpec("run_command", "Request approval to run a command in the selected project.", {
         "command": Param("string", "Exact shell command.", max_length=8000, min_length=1),
     }, EDIT_MODE),
@@ -402,10 +411,10 @@ def restore_file(path, record):
                    None if before is None else base64.b64decode(before), record["mode"])
 
 
-def start_command(root, command, env):
+def start_command(root, command, env, *, interactive=False):
     options = {"cwd": root, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": env}
     if os.name != "nt":
-        return subprocess.Popen(command, shell=True, stdin=subprocess.DEVNULL,
+        return subprocess.Popen(command, shell=True, stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
                                 start_new_session=True, **options), None
 
     import win32api
@@ -416,8 +425,8 @@ def start_command(root, command, env):
     # assignment. Closing the job then stops descendants even if the shell has exited.
     wrapper = (
         "import json, subprocess, sys\n"
-        "command = json.loads(sys.stdin.buffer.read())\n"
-        "sys.exit(subprocess.call(command, shell=True, stdin=subprocess.DEVNULL))\n"
+        "command = json.loads(sys.stdin.buffer.readline())\n"
+        f"sys.exit(subprocess.call(command, shell=True, stdin={'None' if interactive else 'subprocess.DEVNULL'}))\n"
     )
     job = win32job.CreateJobObject(None, "")
     process = None
@@ -431,8 +440,10 @@ def start_command(root, command, env):
             win32job.AssignProcessToJobObject(job, handle)
         finally:
             handle.Close()
-        with process.stdin:
-            process.stdin.write(json.dumps(command).encode("ascii"))
+        process.stdin.write(json.dumps(command).encode("ascii") + b"\n")
+        process.stdin.flush()
+        if not interactive:
+            process.stdin.close()
         return process, job
     except Exception as exc:
         job.Close()
@@ -455,7 +466,7 @@ def run_command(root, command, emit, checkpoint, limit):
     return stream_command(process, emit, checkpoint, limit, job=job)
 
 
-def stream_command(process, emit, checkpoint, limit, *, job=None, is_group=True):
+def stream_command(process, emit, checkpoint, limit, *, job=None, is_group=True, continuous=False):
     pending = queue.Queue(maxsize=32)
     stopping = threading.Event()
 
@@ -493,7 +504,7 @@ def stream_command(process, emit, checkpoint, limit, *, job=None, is_group=True)
                 finished += 1
                 continue
             model_output.add(label, chunk)
-            saved = chunk[:remaining]
+            saved = chunk if continuous else chunk[:remaining]
             if saved:
                 emit("command_output", {"stream": label, "text": saved})
                 remaining -= len(saved)

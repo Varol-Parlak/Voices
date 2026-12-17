@@ -992,7 +992,7 @@ function showApproval(action, id) {
     : call.name === "web_fetch" ? action.fetch_url : JSON.stringify(args, null, 2);
   card.append(header, pre);
 
-  if (call.name === "run_command") {
+  if (["run_command","start_process","process_control"].includes(call.name)) {
     const caution = document.createElement("p");
     caution.className = "approval-caution";
     const runner = action.runner;
@@ -2373,6 +2373,37 @@ function newChat(project = "") {
   renderTasks();
   msgInput.focus();
 }
+
+async function showJobs() {
+  const panel = byId("jobsPanel");
+  const id = conversation;
+  const {active,sessions} = await api("/api/jobs?conversation=" + id);
+  panel.replaceChildren(element("h2","","Active tasks"));
+  if (!active.length) panel.append(element("p","","No active tasks."));
+  for (const t of active) panel.append(actionButton(t.status + " · " + t.id.slice(0,8),"Open task",()=>{
+    panel.close();
+    return openTask(t.id);
+  }));
+  panel.append(element("h3","","Processes in this chat"));
+  if (!sessions.length) panel.append(element("p","","No processes."));
+  for (const job of sessions) {
+    const runner = JSON.parse(job.runner);
+    const path = "/api/jobs/" + id + "/" + job.id;
+    const log = element("pre","","");
+    const scope = runner.kind === "local" ? "Local · account permissions" :
+      "Docker · /workspace · network " + (runner.network ? "on" : "off");
+    panel.append(element("p","",scope + " · " + job.id.slice(0,8) + " · " + job.state),
+      actionButton("Read log","Read log",async () => {log.textContent = (await api(path)).output;}));
+    if (job.state === "running") panel.append(actionButton("Stop","Stop process",async () => {
+      await api(path+"/stop",{});
+      await showJobs();
+    }));
+    panel.append(log);
+  }
+  panel.append(actionButton("Refresh","Refresh jobs",showJobs),actionButton("Close","Close",()=>panel.close()));
+  if (!panel.open) panel.showModal();
+}
+byId("openJobs").onclick = () => run(showJobs);
 
 /* Initial Boot */
 showEmptyChat();

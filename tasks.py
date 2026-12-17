@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+from process_sessions import Processes, SCHEMA as PROCESS_SCHEMA
 from turn_control import CONTROL_SCHEMA, TurnControl
 from conversation_store import Conversations, SCHEMA, backup_legacy, chat_for_write
 from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule
@@ -82,12 +83,13 @@ class Tasks(TurnControl):
                 );
                 CREATE INDEX IF NOT EXISTS task_explorers_parent ON task_explorers(parent);
             """)
-            db.executescript(SCHEMA + CONTROL_SCHEMA)
+            db.executescript(SCHEMA + CONTROL_SCHEMA + PROCESS_SCHEMA)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
                 self._status(db, row["id"], "interrupted")
         self.worktrees = Worktrees(worktree_home or self.database.parent / "worktrees", self.transaction)
         self.runners = CommandRunners(self.database, self.transaction)
         self.runners.reconcile()
+        self.processes = Processes(self.transaction,self.runners)
         self.explorers = Explorers(self.transaction)
         self.explorers.reconcile()
         self.worktrees.reconcile()
@@ -217,6 +219,9 @@ class Tasks(TurnControl):
             if db is not None:
                 if db.execute("""SELECT 1 FROM tasks WHERE conversation=(SELECT conversation FROM tasks WHERE id=?)
                               AND status IN ('running','queued','waiting','question','cancelling')""",(task,)).fetchone():
+                    return "running"
+                if db.execute("SELECT 1 FROM sessions WHERE state='running' AND chat=(SELECT conversation FROM tasks WHERE id=?)",
+                              (task,)).fetchone():
                     return "running"
                 return self._row(db, task)["status"]
             with self.transaction(write=False) as connection:
@@ -423,6 +428,7 @@ class Tasks(TurnControl):
         self._launch(task)
 
     def cancel(self, task):
+        self.processes.stop(self.get(task)["conversation"])
         with self.transaction() as db:
             status = self._row(db, task)["status"]
             if status in ("waiting", "question", "queued"):
@@ -817,9 +823,33 @@ class Tasks(TurnControl):
                         if encoded_args:
                             call["args"] = args
                             call.pop("arguments", None)
-                        if name == "run_command":
+                        if name in ("run_command","start_process","process_control"):
                             self._prepare_command(data, action)
-                        if name == "ask_user":
+                        if name in ("start_process","process_control"):
+                            if data.get("headless"):
+                                raise ValueError("Process sessions require an interactive chat.")
+                            operation = args.get("operation","start")
+                            chat = self.get(task)["conversation"]
+                            runner = action["runner"]
+                            if operation in ("input","start"):
+                                command = args.get("command",args.get("text",""))
+                                decision, reason = evaluate("run_command",command,self.permissions.rules(data["project"]),
+                                                            runner=runner)
+                                if decision == "deny":
+                                    raise ValueError("Denied by " + reason)
+                                if "decision" not in action:
+                                    self._wait_for_action(task,data,action,end-time.monotonic(),elapsed())
+                                    return None
+                                if not action["decision"]:
+                                    raise ValueError("Process action declined.")
+                            action["started"] = True
+                            self._persist(task,data,"tool_started",action)
+                            if operation == "start":
+                                result = self.processes.start(chat, task, root, checkout, runner, action["id"],
+                                                              command, args["timeout"])
+                            else:
+                                result = self.processes.control(chat,args["session"],operation,args["text"],runner)
+                        elif name == "ask_user":
                             if data.get("headless"):
                                 raise ValueError("Interactive questions are unavailable in headless mode.")
                             if "answer" not in action:
@@ -863,7 +893,7 @@ class Tasks(TurnControl):
                                                      emit, checkpoint, limits.tool_chars, reads=data["reads"])
                     except (ValueError, OSError) as exc:
                         result = {"error": str(exc)}
-                command_ran = name == "run_command" and action.get("started")
+                command_ran = name in ("run_command","start_process") and action.get("started")
                 if verification and (command_ran or result.get("modified")):
                     data["verification_needed"] = True
                 if verification and name == "run_command" and isinstance(args, dict) and args.get("command") == verification:

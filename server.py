@@ -207,6 +207,24 @@ def create_app(database=None, *, permissions=None, env_path=None):
             config["branch_from"] = str(UUID(str(data["branch_from"])))
         return jsonify(tasks.create(task, conversation, config, build_system=system)), 202
 
+    app.extensions["voices_processes"] = tasks.processes
+
+    @app.get("/api/jobs")
+    def jobs():
+        with tasks.transaction(write=False) as db:
+            active = [dict(row) for row in db.execute("""SELECT id, conversation, status FROM tasks
+                WHERE status IN ('running','queued','waiting','question','cancelling')""")]
+        chat = str(UUID(request.args.get("conversation","")))
+        return jsonify(active=active, sessions=tasks.processes.list(chat))
+
+    @app.get("/api/jobs/<uuid:chat>/<identifier>")
+    def poll_process(chat,identifier):
+        return jsonify(tasks.processes.control(str(chat),identifier,"poll"))
+
+    @app.post("/api/jobs/<uuid:chat>/<identifier>/stop")
+    def stop_process(chat,identifier):
+        return jsonify(tasks.processes.control(str(chat),identifier,"stop"))
+
     @app.get("/api/permissions")
     def permission_list():
         project = selected_project(request.args)

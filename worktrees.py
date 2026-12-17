@@ -622,6 +622,8 @@ class Worktrees:
         with self.transaction(write=False) as db:
             entries = db.execute("""SELECT status, task_reviews.data FROM task_reviews JOIN tasks
                 ON tasks.id=task_reviews.task WHERE NOT EXISTS (
+                    SELECT 1 FROM sessions WHERE chat=tasks.conversation AND state='running')
+                AND NOT EXISTS (
                     SELECT 1 FROM tasks current WHERE current.conversation=tasks.conversation
                     AND current.status IN ('running','queued','waiting','question','cancelling','interrupted'))
                 """).fetchall()
