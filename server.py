@@ -15,10 +15,11 @@ from flask import Flask, Response, jsonify, render_template, request
 from command_runners import settings as runner_settings
 
 from app_settings import SETTINGS_SECTIONS, read_settings, save_settings
+from conversation_store import project_id
 from gemini_thinking import thinking_levels
 from local_open import open_local
 from project_paths import owned_worktree
-from project_registry import configured_folders, register_project
+from project_registry import configured_folders, register_project, unregister_project
 from prompts import build_system_prompt
 from external_models import ROUTES, capabilities
 from providers import model_catalog
@@ -163,7 +164,8 @@ def create_app(database=None, *, permissions=None, env_path=None):
 
     @app.get("/api/projects")
     def projects():
-        return jsonify(tasks.chats.projects(project_options(), request.args.get("archived") == "1"))
+        return jsonify(tasks.chats.projects(project_options(), request.args.get("archived") == "1",
+                                           configured_folders(include_missing=True)))
 
     @app.patch("/api/conversations/<uuid:conversation>")
     def edit_chat(conversation):
@@ -180,6 +182,17 @@ def create_app(database=None, *, permissions=None, env_path=None):
         except (OSError, sqlite3.Error):
             return jsonify(error="Could not save the local project registry. Check its permissions."), 500
         return jsonify(path=path, goal=goal), 201 if created else 200
+
+    @app.delete("/api/projects/<identifier>")
+    def remove_project(identifier):
+        try:
+            root = next((root for root in configured_folders(include_missing=True)
+                         if project_id(root) == identifier), None)
+            if root is not None and unregister_project(root):
+                return jsonify(ok=True)
+        except (OSError, sqlite3.Error):
+            return jsonify(error="Could not save the local project registry. Check its permissions."), 500
+        return jsonify(error="Project folder is no longer registered."), 404
 
     @app.get("/api/conversations")
     def conversations():

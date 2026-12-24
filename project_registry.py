@@ -62,21 +62,44 @@ def get_goal_profile(goal_id):
     return ""
 
 
-def _canonical_folders(goals):
+def _canonical_folder(folder, include_missing=False):
+    try:
+        path = Path(folder).expanduser().resolve(strict=not include_missing)
+        if include_missing or path.is_dir():
+            return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _canonical_folders(goals, include_missing=False):
     folders = {}
     for goal, settings in goals.items():
         for folder in settings.get("folders", []):
-            try:
-                path = Path(folder).expanduser().resolve(strict=True)
-                if path.is_dir():
-                    folders[path] = goal
-            except (OSError, ValueError, RuntimeError):
-                continue
+            path = _canonical_folder(folder, include_missing)
+            if path is not None:
+                folders[path] = goal
     return folders
 
 
-def configured_folders():
-    return {str(path): goal for path, goal in _canonical_folders(load_goals()).items()}
+def configured_folders(*, include_missing=False):
+    return {str(path): goal for path, goal in _canonical_folders(load_goals(), include_missing).items()}
+
+
+def _save_goals(goals):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=GOALS_FILE.parent,
+                                         prefix="goals.json.", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(goals, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, GOALS_FILE)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def register_project(value):
@@ -105,17 +128,22 @@ def register_project(value):
             return str(actual), folders[actual], False
         goal = _unique_id(goals, "_".join(path.name.lower().split()) or "project")
         goals[goal] = {"keywords": [path.name], "folders": [str(path)], "profile": ""}
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=GOALS_FILE.parent,
-                                             prefix="goals.json.", delete=False) as stream:
-                temporary = Path(stream.name)
-                json.dump(goals, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, GOALS_FILE)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        _save_goals(goals)
     return str(path), goal, True
+
+
+def unregister_project(path):
+    root = Path(path)
+    with closing(sqlite3.connect(GOALS_FILE.with_suffix(".json.lock"), timeout=10)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        goals = load_goals()
+        changed = False
+        for settings in goals.values():
+            folders = settings.get("folders", [])
+            remaining = [folder for folder in folders if _canonical_folder(folder, include_missing=True) != root]
+            if remaining != folders:
+                settings["folders"] = remaining
+                changed = True
+        if changed:
+            _save_goals(goals)
+        return changed

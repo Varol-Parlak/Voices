@@ -239,8 +239,38 @@ button:disabled {
 .history-tabs button[aria-pressed=true], .history-action:hover, .folder-name:hover {
   background:var(--active-bg); color:var(--text);
 }
-.folder-name { flex:1; font-size:13px; color:var(--text); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.folder-name { flex:1; min-width:0; font-size:13px; color:var(--text); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .folder-count { font-size:11px; color:var(--text-secondary); font-variant-numeric:tabular-nums; }
+.folder-icon-btn {
+  display: grid;
+  place-items: center;
+  flex: 0 0 25px;
+  height: 25px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 16px;
+  line-height: 1;
+}
+.folder-icon-btn:hover, .folder-row:has(.project-actions-menu:popover-open) .folder-icon-btn:last-of-type {
+  background: var(--hover-bg);
+  color: var(--text);
+}
+.project-actions-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: max-content;
+  min-width: 148px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--popover-bg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.project-actions-menu button { display: block; width: 100%; }
 .folder-chats { margin:-6px 0 0 10px; border-left:1px solid var(--border); padding-left:6px; }
 .folder-chats .conv-row-wrap { min-width:0; }
 .chat-name { display:block; width:100%; padding:10px; margin-block:10px; }

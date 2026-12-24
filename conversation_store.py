@@ -94,24 +94,22 @@ class Conversations:
                         index_chat(db, chat)
                 db.execute("UPDATE chat_migration SET through_row=? WHERE version=1", (rows[-1]["rowid"],))
 
-    def projects(self, roots, archived=False):
+    def projects(self, roots, archived=False, known_roots=()):
         self.migrate()
         with self.transaction(write=False) as db:
             counts = {row["root"]: row for row in db.execute(
                 "SELECT root,count(*) AS n,max(updated) AS recent FROM chats WHERE archived=? GROUP BY root",
                 (archived,))}
         result = []
-        paths = set(roots) | set(counts) | {""}
-        names = [Path(root).name.casefold() for root in paths]
+        paths = set(roots) | (set(known_roots) & counts.keys()) | {""}
+        if MIXED in counts:
+            paths.add(MIXED)
         for root in paths:
-            name = Path(root).name
-            if names.count(name.casefold()) > 1:
-                name += " · " + str(Path(root).parent)
-            label = {"": "General chats", MIXED: "Multiple projects"}.get(root, name)
+            label = {"": "General chats", MIXED: "Multiple projects"}.get(root, Path(root).name)
             result.append(dict(id=project_id(root), root=root, label=label, available=not root or root in roots,
                                count=counts[root]["n"] if root in counts else 0,
                                updated=counts[root]["recent"] if root in counts else 0))
-        return sorted(result, key=lambda p: (not p["root"], -p["updated"], p["label"]))
+        return sorted(result, key=lambda p: (not p["root"], -p["updated"], p["label"], p["root"]))
 
     def update(self, chat, changes):
         if not isinstance(changes, dict) or not changes or changes.keys() - {"title", "pinned", "archived"}:

@@ -157,8 +157,6 @@ function formatName(value) {
 
 function projectName(path) {
   if (!path) return "";
-  const goal = options?.projects?.[path];
-  if (goal) return formatName(goal);
   return path.split(/[\\/]/).filter(Boolean).pop() || path;
 }
 
@@ -361,15 +359,17 @@ function renderProjectMenu() {
     switchProject("");
   }));
 
-  const entries = Object.entries(options?.projects || {});
-  if (entries.length) {
+  const paths = Object.keys(options?.projects || {});
+  if (paths.length) {
     const div = document.createElement("div");
     div.className = "popover-divider";
     menu.append(div);
-    for (const [path, goal] of entries) {
-      menu.append(createPopoverItem(formatName(goal), path, state.project === path, () => {
+    for (const path of paths) {
+      const item = createPopoverItem(projectName(path), "", state.project === path, () => {
         if (path !== state.project || viewedTask && viewedTask.project !== path) switchProject(path);
-      }));
+      });
+      item.title = path;
+      menu.append(item);
     }
   }
   if (state.project) {
@@ -1414,7 +1414,6 @@ const foldersOpen = new Set(JSON.parse(localStorage.getItem("folders-open") || "
 let projectGroups = [];
 let archived = false;
 let branchFrom = null;
-let filterFolder = "";
 
 function element(tag, cls, text) {
   const el = document.createElement(tag);
@@ -1432,6 +1431,57 @@ function actionButton(text, label, action, cls = "history-action") {
   return button;
 }
 
+function newProjectChatButton(group) {
+  const button = actionButton("", "New chat in " + group.label, () => newChat(group.root),
+    "folder-icon-btn");
+  button.append(createSvg("svg", {
+    width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+    "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
+  }, [createSvg("path", {
+    d: "M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6M10 14l.5-3.5L18 3l3 3-7.5 7.5L10 14Z",
+  })]));
+  return button;
+}
+
+function projectActions(group) {
+  const menu = element("div", "project-actions-menu");
+  menu.setAttribute("popover", "auto");
+  const button = actionButton("⋯", "Project actions for " + group.label, closeAllMenus, "folder-icon-btn");
+  button.popoverTargetElement = menu;
+  menu.addEventListener("toggle", event => {
+    if (event.newState !== "open") return;
+    const rect = button.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, rect.right - menu.offsetWidth)}px`;
+    const below = rect.bottom + 4;
+    const top = below + menu.offsetHeight <= window.innerHeight - 8
+      ? below : Math.max(8, rect.top - menu.offsetHeight - 4);
+    menu.style.top = `${top}px`;
+    menu.querySelector("button:not(:disabled)")?.focus({preventScroll: true});
+  });
+  menu.addEventListener("keydown", event => {
+    if (event.key === "Escape") event.stopPropagation();
+  });
+  const openButton = actionButton("Open in File Explorer", "Open in File Explorer", () => {
+    menu.hidePopover();
+    return api("/api/open-local", { project: group.root, action: "explorer", target: "." });
+  });
+  openButton.disabled = !group.available || !options?.local_open;
+  menu.append(openButton, actionButton("Remove project", "Remove project", async () => {
+    menu.hidePopover();
+    if (!window.confirm(`Remove ${group.label} from Voices? Your files and conversation history will be kept.`)) return;
+    await api("/api/projects/" + group.id, {}, "DELETE");
+    if (options) delete options.projects[group.root];
+    if (state.project === group.root) {
+      state.project = "";
+      state.mode = "read";
+      branchFrom = null;
+    }
+    if (options) syncAllMenusAndLabels();
+    await refreshTasks();
+  }));
+  return [button, menu];
+}
+
 function renderTasks() {
   if (!conversations) return;
   const list = byId("savedTasks");
@@ -1441,9 +1491,7 @@ function renderTasks() {
     byId("tab" + tab).setAttribute("aria-pressed", String(historyTab === tab));
   }
   byId("showArchive").textContent = archived ? "Show active" : "Archived";
-  byId("searchScope").hidden = !filterFolder;
-  byId("searchScope").textContent = filterFolder ? "Clear folder filter ×" : "";
-  if (historyTab === "Projects" && !searchQuery.trim() && !filterFolder) {
+  if (historyTab === "Projects" && !searchQuery.trim()) {
     for (const group of projectGroups) {
       const row = element("div", "folder-row");
       const open = foldersOpen.has(group.id);
@@ -1459,18 +1507,14 @@ function renderTasks() {
       toggle.setAttribute("aria-expanded", open);
       row.append(toggle, element("small", "folder-count", group.count));
       if (group.available) {
-        row.append(actionButton("+", "New chat in " + group.label, () => newChat(group.root)));
+        row.append(newProjectChatButton(group));
       } else if (group.id !== "mixed") {
         row.append(actionButton("↗", "Reconnect original folder", () => addProjectDialog.showModal()));
       }
+      if (group.root && group.id !== "mixed") row.append(...projectActions(group));
       list.append(row);
       if (open) {
         const body = element("div", "folder-chats");
-        body.append(actionButton("Search here", "Search " + group.label, () => {
-          filterFolder = group.id;
-          historySearch.focus();
-          return refreshTasks();
-        }));
         if (group.page) renderChatRows(body, group.page, group);
         else body.append(element("small", "history-empty", "Loading…"));
         list.append(body);
@@ -1555,7 +1599,7 @@ async function refreshTasks(append = false) {
     conversations = null;
     return;
   }
-  if (historyTab !== "Recent" && !searchQuery.trim() && !filterFolder) {
+  if (historyTab !== "Recent" && !searchQuery.trim()) {
     const groups = await api("/api/projects?archived=" + Number(archived));
     if (request !== historyRequest) return;
     projectGroups = groups;
@@ -1567,7 +1611,7 @@ async function refreshTasks(append = false) {
       return;
     }
   }
-  const page = await getPage(filterFolder, append ? conversations : null);
+  const page = await getPage("", append ? conversations : null);
   if (request !== historyRequest) return;
   conversations = page;
   renderTasks();
@@ -1576,13 +1620,12 @@ async function refreshTasks(append = false) {
 for (const tab of ["Projects", "Recent"]) byId("tab" + tab).onclick = () => {
   historyTab = tab;
   localStorage.setItem("history-tab", tab);
-  filterFolder = searchQuery = historySearch.value = "";
+  searchQuery = historySearch.value = "";
   clearSearch.hidden = true;
   run(refreshTasks);
 };
 byId("sidebarAddProject").onclick = () => addProjectDialog.showModal();
 byId("showArchive").onclick = () => { archived = !archived; run(refreshTasks); };
-byId("searchScope").onclick = () => { filterFolder = ""; run(refreshTasks); };
 
 async function previousTurns(task, before, initial = false) {
   const params = new URLSearchParams({transcript:"1"});
@@ -2126,10 +2169,7 @@ byId("addProjectForm").addEventListener("submit", async event => {
     }
     await refreshTasks();
     input.value = "";
-    if (addProjectDialog.open) {
-      addProjectDialog.close();
-      toggleMenu("projectPickerBtn", "projectMenu");
-    }
+    if (addProjectDialog.open) addProjectDialog.close();
   } catch (failure) {
     error.textContent = failure.message;
   } finally {

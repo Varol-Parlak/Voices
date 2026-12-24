@@ -8,7 +8,8 @@ Other configured endpoints receive the corresponding selected task data. Selecti
 
 ## Projects and tasks
 
-- Open **Projects** to expand a folder or start a chat with its **+** button. **Recent** lists conversations across folders. Opening a chat loads ten turns at a time. Rename, pin, archive and restore from the chat controls. To switch projects, start fresh or copy the last request into an editable draft.
+- **Projects** shows each folder by name. Use the new chat button beside a folder to start a conversation there. The **⋯** menu opens the folder in File Explorer on Windows or removes it from Voices. Removing a project keeps its files and chats. You can still find those chats in **Recent** and re-add the same folder to group them again.
+- **Recent** lists conversations across folders. Opening a chat loads ten turns at a time. Rename, pin, archive and restore from the chat controls. To switch projects, start fresh or copy the last request into an editable draft.
 - Git edit conversations keep a private checkout. Follow-up reads see the same edits. Review changes before applying to your main checkout. An old turn is a checkpoint. If Voices detects a conflict, inspect the checkout and refresh the comparison. Archive preserves work. Discard releases a workspace.
 - Use **Steer now** for a correction, **Queue next** for a follow-up, and **Stop** to interrupt. Pending questions and approvals are separate. **Memory** controls explicit personal, project and chat notes. Ordinary history stays within a provider and conversation.
 - Use the project menu to enable **Delegate work**. Research, test inspection and review specialists are read-only. Up to two writers each receive one visible UTF-8 file and instructions. They share the parent budget and draft in private temporary folders. Review each diff separately. The merge refuses a changed base revision. The main agent remains responsible for tests.

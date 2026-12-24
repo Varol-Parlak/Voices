@@ -32,8 +32,10 @@ class ProcessTimeout(ValueError):
 
 def bounded_process(argv, *, env, limit, checkpoint, timeout=15, stdin=subprocess.DEVNULL, cwd=None):
     """Read a bounded prefix, killing the process on overflow, timeout or cancellation."""
+    # The desktop shortcut runs via pythonw, so Windows would allocate a console for Git.
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     with subprocess.Popen(argv, shell=False, stdin=stdin, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env=env, cwd=cwd) as process:
+                          stderr=subprocess.DEVNULL, env=env, cwd=cwd, creationflags=creationflags) as process:
         chunks = queue.Queue(maxsize=4)
         stopped = threading.Event()
 

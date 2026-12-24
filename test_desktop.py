@@ -18,6 +18,30 @@ from desktop import desktop_instance, serve_locally
 
 
 class DesktopTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows consoles")
+    def test_bounded_process_runs_without_a_console_window(self):
+        # Use the base executable so the virtual environment launcher does not attach a console.
+        subprocess.run(
+            [sys._base_executable, "-c", """
+import ctypes
+import sys
+from process_tools import bounded_process, scrub_environment
+
+assert ctypes.windll.kernel32.GetConsoleCP() == 0
+probe = '''
+import ctypes
+get_window = ctypes.windll.kernel32.GetConsoleWindow
+get_window.restype = ctypes.c_void_p
+print(bool(get_window()))
+'''
+output, truncated, code = bounded_process(
+    [sys.executable, "-c", probe], env=scrub_environment(), limit=16, checkpoint=lambda: None,
+)
+assert (output.strip(), truncated, code) == (b"False", False, 0), (output, truncated, code)
+"""],
+            cwd=Path(__file__).parent, creationflags=subprocess.DETACHED_PROCESS, check=True, timeout=30,
+        )
+
     def test_startup_does_not_load_index_or_inference_sdks(self):
         # Use a fresh interpreter so imports from other tests cannot mask a regression.
         subprocess.run([sys.executable, "-c", """
