@@ -23,10 +23,10 @@ WORKER = "import sys; sys.path.insert(0, sys.argv[1]); from evals.worker import 
 RESULT_BUDGET = 512_000
 
 
-def worker_environment(provider, timeout):
+def worker_environment(provider, timeout, max_rounds=50, max_output_tokens=8192):
     env = scrub_environment()
-    env.update(PYTHON_DOTENV_DISABLED="1", VOICES_MAX_ROUNDS="50",
-               VOICES_MAX_SECONDS=str(max(1, timeout - 3)), VOICES_MAX_OUTPUT_TOKENS="8192",
+    env.update(PYTHON_DOTENV_DISABLED="1", VOICES_MAX_ROUNDS=str(max_rounds),
+               VOICES_MAX_SECONDS=str(max(1, timeout - 3)), VOICES_MAX_OUTPUT_TOKENS=str(max_output_tokens),
                VOICES_OLLAMA_NUM_CTX="16384", PYTHONDONTWRITEBYTECODE="1",
                VOICES_ENV_PASSTHROUGH="PYTHONDONTWRITEBYTECODE")
     if provider == "gemini":
@@ -48,6 +48,7 @@ def decode_worker(raw):
     if not isinstance(result, dict):
         raise ValueError("Invalid worker result.")
     tokens, evidence = result.get("tokens"), result.get("evidence")
+    trace = result.get("trace")
     status = result.get("status")
     if (type(result.get("schema_version")) is not int or result["schema_version"] != SCHEMA_VERSION
             or not isinstance(status, str) or status not in TERMINAL
@@ -56,6 +57,8 @@ def decode_worker(raw):
             or not isinstance(tokens, dict) or set(tokens) != set(USAGE_KEYS)
             or any(value is not None and (type(value) is not int or value < 0) for value in tokens.values())
             or not isinstance(evidence, list)
+            or not isinstance(trace, list) or any(not isinstance(call, dict) for call in trace)
+            or not isinstance(result.get("tool_failures"), list) or not isinstance(result.get("stop_reason"), str)
             or any(not isinstance(item, dict) or not isinstance(item.get("name"), str) for item in evidence)):
         raise ValueError("Invalid worker result.")
     return result
@@ -67,6 +70,8 @@ def run_case(case_id, repeat, settings):
     record = {"case": case_id, "fixture_revision": fixture_revision(case), "repeat": repeat,
               "result": "error", "verifier": "not_run", "passed": False, "failure_category": None,
               "rounds": None, "tools": {}, "tokens": dict.fromkeys(USAGE_KEYS)}
+    if "raw_token_budget" in settings:
+        record["raw_token_budget"] = settings["raw_token_budget"]
     with tempfile.TemporaryDirectory(prefix="voices-eval-") as directory:
         control = Path(directory).resolve()
         project = control / "project"
@@ -81,7 +86,9 @@ def run_case(case_id, repeat, settings):
                 stream.seek(0)
                 raw, capped, code = bounded_process(
                     [sys.executable, "-I", "-c", WORKER, str(ROOT)], cwd=control,
-                    env=worker_environment(settings["provider"], settings["timeout"]), limit=RESULT_BUDGET,
+                    env=worker_environment(settings["provider"], settings["timeout"],
+                                           settings.get("max_rounds", 50), settings.get("max_output_tokens", 8192)),
+                    limit=RESULT_BUDGET,
                     checkpoint=lambda: None, timeout=settings["timeout"], stdin=stream,
                 )
             if capped or code != 0:
@@ -97,6 +104,7 @@ def run_case(case_id, repeat, settings):
                 record.update(result=result, verifier=outcome, verifier_reason=reason, failure_category=failure,
                               passed=failure is None, rounds=task["rounds"], tokens=task["tokens"],
                               model_usage=task.get("model_usage", []),
+                              trace=task["trace"], tool_failures=task["tool_failures"], stop_reason=task["stop_reason"],
                               tools=dict(sorted(Counter(item["name"] for item in task["evidence"]).items())))
         except ProcessTimeout:
             record["failure_category"] = "timeout"
@@ -127,6 +135,10 @@ def main(argv=None):
     parser.add_argument("--exploration", choices=("off", "on"))
     parser.add_argument("--explorer-model")
     parser.add_argument("--max-total-tokens", type=positive, default=25_000)
+    parser.add_argument("--max-rounds", type=positive, default=50)
+    parser.add_argument("--max-output-tokens", type=positive, default=8192)
+    parser.add_argument("--suite-token-budget", type=positive,
+                        help="Reserve estimated input and bounded output across all cases, including cache hits.")
     parser.add_argument("--timeout", type=positive, default=120, help="Wall-clock seconds per task.")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--yes", action="store_true", help="Authorize live inference.")
@@ -153,6 +165,8 @@ def main(argv=None):
         parser.error("The scripted provider uses model replay-v1.")
     if args.explorer_model and args.exploration != "on":
         parser.error("Specify --exploration on to select an explorer model.")
+    if args.suite_token_budget and args.exploration == "on":
+        parser.error("Suite budgets require exploration off because concurrent explorers cannot reserve tokens.")
     defaults = EXPLORER_CASES if args.exploration else CASES
     unavailable = {}
     if live:
@@ -166,10 +180,15 @@ def main(argv=None):
     settings = {"provider": args.provider, "model": args.model or "replay-v1", "tier": args.tier,
                 "seed": args.seed, "max_total_tokens": args.max_total_tokens, "timeout": args.timeout,
                 "trust_project_code": args.trust_project_code, "exploration": args.exploration,
-                "explorer_model": args.explorer_model}
+                "explorer_model": args.explorer_model, "max_rounds": args.max_rounds,
+                "max_output_tokens": args.max_output_tokens, "suite_token_budget": args.suite_token_budget}
     report = {"schema_version": SCHEMA_VERSION, "harness_revision": harness_revision(),
               "kind": "live" if live else "scripted", "execution": settings,
               "configured_token_budget": args.max_total_tokens * len(cases) * args.repeats, "runs": []}
+    remaining = args.suite_token_budget
+    if remaining is not None:
+        report["configured_token_budget"] = min(remaining, report["configured_token_budget"])
+        report["remaining_suite_tokens"] = remaining
     print(f"{report['kind']} evaluation: {len(cases)} case(s), {args.repeats} repeat(s) each", file=sys.stderr)
     if live:
         print(f"Configured exposure: {report['configured_token_budget']} counted tokens. A provider turn can "
@@ -177,10 +196,26 @@ def main(argv=None):
     try:
         for case in cases:
             for repeat in range(1, args.repeats + 1):
-                run = run_case(case, repeat, settings)
+                run_settings = settings
+                if remaining is not None:
+                    run_settings = dict(settings, raw_token_budget=min(remaining, args.max_total_tokens))
+                run = run_case(case, repeat, run_settings)
                 report["runs"].append(run)
                 print(f"{case} [{repeat}]: {run['verifier']} ({run['result']})", file=sys.stderr)
+                if remaining is not None:
+                    used = run["tokens"]["total"]
+                    if used is None or any("usage" not in call for call in run.get("trace", [])):
+                        report["remaining_suite_tokens"] = None
+                        report["suite_stop_reason"] = run.get("stop_reason", "missing_usage")
+                    else:
+                        remaining -= used
+                        report["remaining_suite_tokens"] = remaining
+                        if remaining < 0 or (remaining == 0 and len(report["runs"]) < len(cases) * args.repeats):
+                            report["suite_stop_reason"] = "token_budget"
                 write_json(args.output, report)
+                if "suite_stop_reason" in report:
+                    print("Suite stopped:", report["suite_stop_reason"], file=sys.stderr)
+                    return 1
     except KeyboardInterrupt:
         return 130
     except OSError as exc:

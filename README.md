@@ -226,6 +226,12 @@ The CLI rejects actions that require approval. For a command you trust, pass a w
 
 Use `--list` to list cases, pass `--case NAME` for each case to run, and set `--repeats` to repeat them on fresh fixtures. The default scripted provider exercises real task tools and the verifier offline. Eval runs use their fixture verifier in place of the project verification gate. Use `--case skill-guidance --case untrusted-project-skill` to replay the skill-loading and approval cases. Reports record the verifier outcome separately from task completion, along with case revision, task rounds, tool counts, latency and usage. A token category is `null` if any model turn omitted it. A dirty harness revision carries a `+dirty` suffix. Comparison pairs repeats with the same fixture revision and marks missing pairs and incompatible verifier modes.
 
+Headless tasks omit interactive-only tools, deletion, and commands without a grant. Plain eval fixtures also omit Git tools. The scripted documentation lookup and test–fix–retest cases retain their specific grants. Approval rules still apply if a model requests a hidden tool.
+
+Use `--max-rounds` for task rounds and `--max-output-tokens` for the maximum output of each model call. Reports include a per-call trace with offered tool counts, requested tool names, token usage and truncation. They record tool failure categories and the task stop reason without including arguments, prompts or raw errors.
+
+With exploration off, `--suite-token-budget` shares an allowance across cases and repeats. Each task can use up to the lesser of the remaining allowance and `--max-total-tokens`. This additional check counts raw provider totals including cached input. Before a request, Voices reserves estimated input plus a margin and limits output to the remaining space. After edits it can use the last affordable turn to give a short answer without tools. Missing totals or an incomplete request trace stop the suite. Input estimates can differ from actual usage, so leave a margin below a spending limit.
+
 Run a capped live eval only when you want model-quality measurements.
 
 ```powershell

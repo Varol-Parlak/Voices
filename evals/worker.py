@@ -7,6 +7,8 @@ from pathlib import Path
 from evals.cases import CASES, DOCS_MARKER, DOCS_URL, PAGED_MARKER, RETEST_COMMAND, SKILL_MARKER, SKILL_NAME
 from explorers import SYSTEM as EXPLORER_SYSTEM
 from providers import ModelTurn
+from task_runtime import USAGE_KEYS
+from task_tools import SPECS
 from voices_cli import run_headless
 
 
@@ -98,13 +100,46 @@ def task_evidence(events):
             call = data["call"]
             commands[data["id"]] = call.get("args", call.get("arguments", {})).get("command")
         if event["kind"] == "tool_result":
-            result = {key: data[key] for key in ("name", "path", "start_line", "end_line", "changed", "exit_code",
+            result = {key: data[key] for key in ("path", "start_line", "end_line", "changed", "exit_code",
                                               "untrusted", "status", "skill")
                       if key in data}
+            result["name"] = data["name"] if data["name"] in SPECS else "unknown"
             if data["id"] in commands:
                 result["is_retest_command"] = commands[data["id"]] == RETEST_COMMAND
             evidence.append(result)
     return evidence
+
+
+def diagnostics(events, status):
+    """Keep only known categories and counters. Never copy prompts, tool arguments or errors."""
+    calls, failures = [], []
+    stop = status
+    for event in events:
+        kind, data = event["kind"], event["data"]
+        if kind == "eval_request":
+            calls.append({key: data[key] for key in ("tools_offered", "output_limit", "final_only")})
+        elif kind == "eval_response" and calls:
+            calls[-1].update(usage={key: data["usage"].get(key) for key in USAGE_KEYS},
+                             truncated=data["truncated"],
+                             calls=[name if name in SPECS else "unknown" for name in data["calls"]])
+        elif kind == "tool_result" and ("error" in data or data.get("exit_code")):
+            error = str(data.get("error", "")).lower()
+            category = "exit_code" if data.get("exit_code") else "tool_error"
+            if "rejected" in error or "denied" in error or "declined" in error:
+                category = "denied"
+            elif "unavailable" in error or "interactive" in error:
+                category = "unavailable"
+            failures.append({"tool": data["name"] if data["name"] in SPECS else "unknown", "category": category})
+        elif kind == "error":
+            message = data.get("message", "").lower()
+            for fragment, reason in (("token budget", "token_budget"), ("missing provider token", "missing_usage"),
+                                     ("round limit", "round_limit"), ("time limit", "time_limit"),
+                                     ("no progress", "stalled"), ("without progress", "stalled"),
+                                     ("incomplete", "incomplete_output")):
+                if fragment in message:
+                    stop = reason
+                    break
+    return {"trace": calls, "tool_failures": failures, "stop_reason": stop}
 
 
 def fixture_documentation(url, _deadline, checkpoint, *, output_limit):
@@ -127,10 +162,13 @@ def main():
          "exploration": exploration, "explorer_model": request.get("explorer_model")},
         prefixes=(command,) if command else (), max_total_tokens=request["max_total_tokens"], seed=request["seed"],
         model_request=scripted_model(case, exploration) if scripted else None, eval_mode=True, exact_command=command,
+        raw_token_budget=request.get("raw_token_budget"),
         state_parent=Path.cwd(), documentation_fixture=(DOCS_URL, fixture_documentation)
         if scripted and case.check == "documentation-lookup" else None,
     )
-    task["evidence"] = task_evidence(task.pop("events"))
+    events = task.pop("events")
+    task["evidence"] = task_evidence(events)
+    task.update(diagnostics(events, task["status"]))
     del task["task"]
     sys.stdout.buffer.write(json.dumps(task, ensure_ascii=False, allow_nan=False).encode("utf-8"))
 

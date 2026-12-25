@@ -189,8 +189,21 @@ SPECS = {spec.name: spec for spec in (
 APPROVED = {"delete_file", "run_command", "web_fetch"}
 
 
-def schemas(mode, *, exploration=False, explorer=False, skills=False):
+def schemas(mode, *, exploration=False, explorer=False, skills=False, headless=False,
+            commands=False, documentation=False, fixture=False):
+    hidden = set()
+    if headless:
+        hidden.update(("ask_user", "browser_check", "start_process", "process_control",
+                       "delegate_edits", "apply_proposal", "mcp_read", "web_search", "delete_file"))
+        if not commands:
+            hidden.add("run_command")
+        if not documentation:
+            hidden.add("web_fetch")
+        if fixture:
+            # The harness creates plain directories without a Git history.
+            hidden.update(("git_status", "git_diff", "git_log", "git_show"))
     return [spec.schema() for spec in SPECS.values() if mode in spec.modes
+            and spec.name not in hidden
             and (not explorer or spec.name in EXPLORER_TOOLS) and (exploration or spec.name not in ("spawn_agent","delegate_edits","apply_proposal"))
             and (skills or spec.name != "use_skill")]
 

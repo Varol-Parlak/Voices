@@ -57,7 +57,7 @@ class HeadlessTests(unittest.TestCase):
             time.sleep(0.025)
         self.fail(f"Task did not reach {desired}: {snapshot}")
 
-    def test_web_and_cli_prepare_the_same_model_request(self):
+    def test_headless_only_advertises_available_tools(self):
         def model(provider, model_id, system, messages, tools, *_args, **options):
             self.sent.append((provider, model_id, system, messages, tools, options))
             return answer()
@@ -65,7 +65,17 @@ class HeadlessTests(unittest.TestCase):
         with patch("tasks.request_turn", side_effect=model):
             self.web_task("completed")
             cli = run_headless(self.request)
-        self.assertEqual(self.sent[0], self.sent[1])
+            run_headless(self.request, prefixes=("python -m unittest",))
+        web, plain, granted = self.sent
+        self.assertEqual(web[:2], plain[:2])
+        self.assertEqual(web[3], plain[3])
+        self.assertIn("Shell commands are unavailable", plain[2])
+        self.assertNotIn("Shell commands are unavailable", granted[2])
+        web_tools, cli_tools, granted_tools = ({t["name"] for t in request[4]} for request in self.sent)
+        self.assertTrue({"browser_check", "start_process", "ask_user", "process_control", "run_command",
+                         "web_fetch", "delete_file"} <= web_tools - cli_tools)
+        self.assertEqual(granted_tools, cli_tools | {"run_command"})
+        self.assertTrue({"read_file", "edit_file", "git_diff"} <= cli_tools)
         self.assertEqual(cli["status"], "completed")
         self.assertEqual(cli["rounds"], 1)
         self.assertEqual(cli["tokens"], {"input": 20, "output": 0, "thoughts": None, "cached": None, "total": None})

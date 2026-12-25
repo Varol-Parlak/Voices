@@ -45,7 +45,7 @@ def usage_totals(usage):
 
 def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_request=None,
                  eval_mode=False, exact_command=None, state_parent=None, on_event=lambda event: None,
-                 documentation_fixture=None):
+                 documentation_fixture=None, raw_token_budget=None):
     config, system = prepare_task(
         data, projects=dict if eval_mode else cli_projects,
         models=model_catalog, voices=voice_options, allow_explicit_project=True,
@@ -60,7 +60,8 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
     denials = permissions.read_denials(config["project"]) if not eval_mode else []
     invocation_runner = permissions.runner(config["project"]) if not eval_mode else {"kind": "local"}
     config.update(headless=True, fixture_eval=eval_mode, grants=grants, denials=denials,
-                  max_total_tokens=max_total_tokens,
+                  max_total_tokens=max_total_tokens, raw_token_budget=raw_token_budget,
+                  documentation_fixture=bool(documentation_fixture),
                   seed=seed, exact_command=exact_command, invocation_runner=invocation_runner)
     start = time.monotonic()
     task, conversation = str(uuid4()), str(uuid4())

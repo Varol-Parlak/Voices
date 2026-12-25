@@ -26,6 +26,38 @@ These are single observations from Edge with an already running server. Each nav
 
 Live Ollama trials used the isolated repository-search fixture, two repeats per setting and a 120-second per-task timeout. Llama 3.1 8B at a 12,000-token threshold failed both verifications without tools. Gemma 4 E2B reached the same threshold twice before editing. At 32,000 tokens Gemma passed both independent verifications, using 18,676 and 15,792 tokens in 20.1 and 20.8 seconds. These trials exercised one fixture without manual intervention. They do not establish a general completion rate.
 
+### Gemini Helium live checks and next changes, 25 December 2026
+
+At `cc975a2`, two disposable fixtures used `gemini-4-helium` on Flex with delegation off. The normal headless task engine ran with a temporary measurement wrapper and a 1,024-token output limit per request. Neither run executed model-edited code. The verifier checked the full file inventory, untouched files, and expected text or Python syntax trees.
+
+| Fixture | Verified edits | Task status | Calls | Input | Output | Thinking | Total | Seconds |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dependent-replacements` | Pass | Completed | 3 | 10,140 | 213 | 175 | 10,528 | 13.2 |
+| `cross-file-rename` | Pass | Interrupted | 4 | 14,539 | 334 | 238 | 15,111 | 37.2 |
+
+The config edit took one read and one multi-edit. For the rename, Helium located both files, read them, edited both, then searched again and requested a shell command. The headless runner rejected the ungranted command. The wrapper stopped before a fifth call because its estimate would exceed the 20,000-token allowance for that fixture. The model never had a chance to respond to the denial. Count this as one completed task out of two. The two correct file outcomes give no evidence about runtime behavior or general success rates.
+
+Across seven calls, input accounted for 24,679 of 25,639 reported tokens (96.3%). Five responses reported 7,111 cached tokens combined. Two omitted cache usage. The totals include cached input and do not represent a bill. The wrapper used task thresholds of 12,500 and 19,000 respectively, with round limits of four and five. Voices normally subtracts reported cache hits for its threshold and checks between responses.
+
+#### Implemented changes for the rerun
+
+1. **Filter tools.** Headless tasks advertise tools based on runner capabilities and grants. These plain-directory fixtures now offer ten tools. The model receives explicit instructions to inspect edits and disclose unrun checks when shell access is unavailable. Permission checks still run.
+2. **Reserve room for the answer.** An optional shared budget counts raw provider totals separately from the existing cache-adjusted allowance. Before each call, Voices reserves estimated input plus a margin and limits output. After changes it can request a tool-free final answer. Missing usage stops further spending.
+3. **Record diagnostics.** The runner accepts round and output limits and records per-call token counts, tool names, failure categories and stop reasons. Reports omit prompts, arguments and raw provider errors.
+
+#### Rerun results
+
+All 164 Python tests, the JavaScript syntax check and all 17 offline scenarios passed before the live run. Both original fixture revisions ran once on Helium Flex with exploration off, a shared allowance of 26,000 raw tokens, a per-task maximum of 17,500, five rounds, 1,024 output tokens per call and a 180-second timeout. The allowance left room for estimation error below the 30,000-token target.
+
+| Fixture | Verified edits | Task status | Calls | Input | Output | Thinking | Total | Seconds |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dependent-replacements` | Pass | Completed | 4 | 9,844 | 246 | 170 | 10,260 | 60.7 |
+| `cross-file-rename` | Pass | Completed | 4 | 8,966 | 535 | 447 | 9,948 | 40.0 |
+
+Helium reread the config after editing. The rename used the reserved final turn with no tools after editing both files. Neither run attempted a shell command or recorded a tool error. Both passed independent file checks. The harness did not execute the edited code or retain the final prose for review.
+
+Together the runs used 20,208 tokens, down 5,431 (21.2%). Mean input per call fell from 3,526 to 2,351 tokens. Combined elapsed time increased from 50.4 to 100.7 seconds. The rerun reported no cache counts. These single observations with different budget settings cannot isolate the effect of individual changes or establish typical latency.
+
 ## What the first release should feel like
 
 Open Voices to a centered new chat. In the left sidebar, switch between **Projects** and **Recent**. Projects is the default when folders exist. Remember the last tab, collapsed sidebar and expanded folders. The counts below are examples.

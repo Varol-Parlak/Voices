@@ -27,7 +27,7 @@ from context_budget import SUMMARY_SYSTEM
 from verification import verification_profile
 from skills import discover, fit_result, load, pinned_start
 from task_request import render_system
-from task_runtime import charged, check_repetition, check_stall, check_token_limit, model_output
+from task_runtime import charged, check_repetition, check_stall, check_token_limit, model_output, plan_request
 from task_tools import APPROVED, SPECS, execute, restore_file, schemas, undo_path, validate
 from web_fetch import MAX_REDIRECTS, TIMEOUT as FETCH_TIMEOUT, destination, fetch_hop, origin
 from worktrees import Worktrees
@@ -764,7 +764,11 @@ class Tasks(TurnControl):
         verification = data.get("verification_command")
         profile = data.get("profile", [{"name":"Project check","command":verification}] if verification else [])
         checks = data.setdefault("checks",{})
-        available = schemas(mode, exploration=data.get("exploration", False), skills=bool(discover(root))) if root else []
+        available = schemas(
+            mode, exploration=data.get("exploration", False), skills=bool(discover(root)),
+            headless=data.get("headless", False), commands=bool(data.get("grants")),
+            documentation=data.get("documentation_fixture", False), fixture=data.get("fixture_eval", False),
+        ) if root else []
         if available:
             from integrations import configuration
             servers = configuration(self.database.parent,data["project"]).get("servers")
@@ -820,12 +824,22 @@ class Tasks(TurnControl):
             if data.get("next_image") and system != SUMMARY_SYSTEM:
                 from browser_checks import with_image
                 messages = with_image(provider, messages, data.pop("next_image"))
+            request = plan_request(data, limits, system, messages, tools)
+            if data.get("fixture_eval"):
+                emit("eval_request", {"tools_offered": len(request.tools), "output_limit": request.output,
+                                      "final_only": request.final_only})
             try:
                 turn = (self.model_request or request_turn)(
-                    provider, model, system, messages, tools, callback,
-                    check_cancelled if flex else checkpoint, limits.output,
+                    provider, model, request.system, messages, request.tools, callback,
+                    check_cancelled if flex else checkpoint, request.output,
                     **({"flex": True} if flex else {}), **kwargs,
                 )
+                if data.get("fixture_eval"):
+                    emit("eval_response", {"usage": turn.usage or {}, "truncated": turn.truncated,
+                                           "calls": [call["name"] if call["name"] in SPECS else "unknown"
+                                                     for call in turn.calls]})
+                if request.final_only:
+                    data["final_only"] = True
                 outcome = "truncated" if turn.truncated else ("retry" if data.get("output_retries") else "ok")
                 workflows.trace(self,task,"compaction" if system == SUMMARY_SYSTEM else "model",
                                 provider,started,outcome,turn.usage,provider+"/"+model)

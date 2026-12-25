@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from dataclasses import dataclass
 
 from context_budget import (SUMMARY_SYSTEM, clear_old, measure, selected_request,
                             summarized_messages, summary_request, task_system)
@@ -16,7 +17,51 @@ def charged(usage):
             + usage.get("thoughts", 0) + usage.get("reservation_charge", 0))
 
 
+@dataclass(frozen=True)
+class RequestPlan:
+    system: str
+    tools: list
+    output: int
+    final_only: bool = False
+
+
+def raw_remaining(data):
+    usage = data.get("usage", {})
+    if usage.get("observations", {}).get("total", 0) != usage.get("turns", 0):
+        raise LimitReached("Missing provider token usage.")
+    return data["raw_token_budget"] - usage.get("total", 0)
+
+
+def plan_request(data, limits, system, messages, tools):
+    """Reserve raw input and output before every budgeted call, including retries and summaries."""
+    if data.get("raw_token_budget") is None:
+        return RequestPlan(system, tools, limits.output)
+    usage = data.get("usage", {})
+    remaining = raw_remaining(data)
+
+    def reserve(prompt, declarations):
+        # Leave room for provider framing and estimation error. Cache hits still count.
+        estimate = measure(prompt, messages, declarations, limits, usage).tokens
+        return estimate * 5 // 4 + 512
+
+    required = reserve(system, tools)
+    final_only = False
+    if tools and data.get("changed") and system != SUMMARY_SYSTEM:
+        final_system = system + ("\n\nGive a brief final report now. State any unfinished work and "
+                                 "unrun checks explicitly. No further tools are available.")
+        final_cost = reserve(final_system, [])
+        if (remaining < required + limits.output + final_cost + 512
+                or data["round"] + 1 >= limits.rounds):
+            system, tools, required, final_only = final_system, [], final_cost, True
+    output = min(limits.output, remaining - required)
+    if output < min(256, limits.output):
+        raise LimitReached("Insufficient token budget for another request.")
+    return RequestPlan(system, tools, output, final_only)
+
+
 def check_token_limit(data, limits):
+    if data.get("raw_token_budget") is not None and raw_remaining(data) < 0:
+        raise LimitReached("Raw token budget exceeded.")
     consumed = charged(data.get("usage", {})) - data.get("run_token_start", 0)
     if limits.total and consumed >= limits.total:
         raise LimitReached("Task token budget reached.")
@@ -103,6 +148,8 @@ def model_output(data, limits, tools, invoke, emit, persist, elapsed):
         record_usage(data, turn, size, limits, emit, elapsed())
         # Complete calls remain usable if surrounding prose was cut off.
         current_text = "".join(answer[start:]) or message_text(data["provider"], turn.message)
+        if data.pop("final_only", False) and (turn.calls or turn.truncated or not current_text.strip()):
+            raise LimitReached("Incomplete budget-limited final answer.")
         if turn.calls or (not turn.truncated and current_text.strip()):
             data.pop("output_retries", None)
             return turn, "".join(answer) or message_text(data["provider"], turn.message)
