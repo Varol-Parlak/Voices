@@ -9,7 +9,7 @@ from uuid import uuid4
 from unittest.mock import patch
 
 from command_policy import headless_command, invocation_grant
-from evals.cases import CASES
+from evals.cases import CASES, SCRIPTED_ONLY
 from evals.compare import compare_reports
 from evals.run import decode_worker, main as eval_main, run_case
 from evals.verify import verify
@@ -187,7 +187,10 @@ class EvalTests(unittest.TestCase):
         ), patch("sys.stderr"):
             self.assertEqual(eval_main(args), 0)
             self.assertEqual({call.args[0] for call in run.call_args_list},
-                             set(CASES) - {"documentation-lookup", "test-fix-retest"})
+                             set(CASES) - set(SCRIPTED_ONLY) - {"test-fix-retest"})
+            for key in SCRIPTED_ONLY:
+                with self.assertRaises(SystemExit):
+                    eval_main([*args, "--case", key, "--trust-project-code"])
             run.reset_mock()
             with self.assertRaises(SystemExit) as error:
                 eval_main([*args, "--case", "test-fix-retest"])

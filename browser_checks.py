@@ -5,12 +5,23 @@ import sys
 from urllib.parse import urlsplit
 
 
-def local_origin(url):
+def local_origin(url, *, scheme="http"):
     parts = urlsplit(url)
-    if (parts.scheme != "http" or parts.hostname not in ("127.0.0.1","localhost","::1")
+    if (parts.scheme != scheme or parts.hostname not in ("127.0.0.1","localhost","::1")
             or parts.username is not None or not parts.port or "\\" in url):
         raise ValueError("Use an explicit local HTTP development server and port.")
     return parts.netloc.lower()
+
+
+def route_socket(socket, origin):
+    try:
+        allowed = local_origin(socket.url, scheme="ws") == origin
+    except ValueError:
+        allowed = False
+    if allowed:
+        socket.connect_to_server()
+    else:
+        socket.close()
 
 
 def check_page(args, checkpoint):
@@ -41,7 +52,7 @@ def check_page(args, checkpoint):
                 viewport={"width":390,"height":844} if mobile else {"width":1280,"height":800},
                 is_mobile=mobile,has_touch=mobile)
             context.route("**/*",route)
-            context.route_web_socket("**/*",lambda socket:socket.close())
+            context.route_web_socket("**/*", lambda socket: route_socket(socket, origin))
             page = context.new_page()
             page.set_default_timeout(3000)
             page.on("pageerror",lambda exc:note(str(exc)))
@@ -57,10 +68,16 @@ def check_page(args, checkpoint):
                     locator.click()
                 elif step["action"]=="fill":
                     locator.fill(step["value"])
-                else:
+                elif step["action"]=="press":
+                    locator.press(step["value"])
+                elif step["action"]=="select":
+                    locator.select_option(step["value"])
+                elif step["action"] in ("wait","expect"):
                     locator.wait_for(state="visible")
-                    if step["value"] not in locator.inner_text():
+                    if step["action"]=="expect" and step["value"] not in locator.inner_text():
                         raise ValueError("Expected text was missing from "+step["selector"])
+                else:
+                    raise ValueError("Unknown browser check action.")
             checkpoint()
             result = {"snapshot":page.locator("body").aria_snapshot()[:8000],"errors":notes,
                       "title":page.title()[:200],"passed":not notes}

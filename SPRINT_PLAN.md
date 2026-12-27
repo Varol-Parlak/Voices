@@ -168,16 +168,16 @@ Right now project indexing (`context.py` + `memory.py`) requires local Ollama (`
 Closes the remaining daily-driver token traps and review blind spots: `writing_workers.py` currently wastes thousands of output tokens rewriting whole files as JSON; "Review with model" (`critique`) stops at page 0 (24 KB); and `browser_check` breaks modern HMR dev servers by killing loopback WebSockets.
 
 ### Implementation Tasks
-- [ ] **5.1 Search/replace edit proposals in `writing_workers.py`**:
+- [x] **5.1 Search/replace edit proposals in `writing_workers.py`**:
   - Change `writing_workers.SYSTEM` and `delegate()` so workers return compact JSON:
     `{"edits": [{"old_text": "...", "new_text": "...", "replace_all": false}]}` for existing files (while still accepting `{"content": "..."}` for new/empty files or full rewrites).
   - Apply edits in-memory using `edit_tools.apply_edit`, run syntax validation for `.py` (`ast.parse`), `.json` (`json.loads`), and `.toml` (`tomllib.loads`) before accepting a proposal (returning a clear worker error if syntax is broken), and store the resulting full content + unified diff preview so `apply_proposal` and conflict verification (`verify()`) continue working identically!
-- [ ] **5.2 Multi-page full-diff independent critique (`server.py`, `templates/scripts.js`)**:
+- [x] **5.2 Multi-page full-diff independent critique (`server.py`, `templates/scripts.js`)**:
   - Upgrade `POST /api/tasks/<task>/critique` (`server.py:372-386`) to iterate across review diff pages (`tasks.review(task, page=...)`) up to a 96,000-character patch budget (always including `diffstat`, `files`, `commits`, and `checks`), clearly listing any files omitted beyond 96 KB instead of silently stopping at page 0 (24 KB).
-- [ ] **5.3 Dev-server / HMR-compatible `browser_check` (`browser_checks.py`, `task_tools.py`)**:
+- [x] **5.3 Dev-server / HMR-compatible `browser_check` (`browser_checks.py`, `task_tools.py`)**:
   - In `browser_checks.py:44`, allow WebSocket connections whose URL matches `local_origin(ws_url) == origin` (so Vite, Next.js, and local live-reload apps work properly) while continuing to abort any cross-origin WebSocket!
   - Extend `browser_check` `steps` actions (`task_tools.py:134` & `browser_checks.py:53-63`) from `("click", "fill", "expect")` to `("click", "fill", "expect", "press", "select", "wait")` (`press` calls `locator.press(value)`, `select` calls `locator.select_option(value)`, `wait` waits for `locator.wait_for(state="visible")`).
-- [ ] **5.4 Scripted eval scenarios & documentation sync (`evals/cases.py`, `evals/scripted.py`, `evals/verify.py`, `README.md`, `IMPLEMENTATION_PLAN.md`)**:
+- [x] **5.4 Scripted eval scenarios & documentation sync (`evals/cases.py`, `evals/scripted.py`, `evals/verify.py`, `README.md`, `IMPLEMENTATION_PLAN.md`)**:
   - Keep all 17 baseline scripted scenarios intact and passing, and add 3 new offline scripted scenarios (bringing baseline to 20):
     1. `compound-check-retest`: verifies multi-step edit + compound check verification flow.
     2. `worktree-symbol-refactor`: exercises `navigate_code` + multi-file `multi_edit` / `apply_patch`.
@@ -191,7 +191,7 @@ Closes the remaining daily-driver token traps and review blind spots: `writing_w
 
 ## Final Sprint Sign-Off Checklist
 
-- [ ] `git status` is clean on `main` with 5 atomic commits (one per completed phase).
-- [ ] `.\.venv\Scripts\python.exe -m unittest discover -v` passes 100%.
-- [ ] `.\.venv\Scripts\python.exe -m evals.run --output "$env:TEMP\voices-final.json"` exits `0` with all cases passing.
-- [ ] `node --check templates/scripts.js` exits `0`.
+- [x] Tracked changes are clean (pre-existing untracked `ARCHITECTURE.md` left untouched by request) on `main` with 5 atomic commits (one per completed phase).
+- [x] `.\.venv\Scripts\python.exe -m unittest discover -v` passes 100%.
+- [x] `.\.venv\Scripts\python.exe -m evals.run --output "$env:TEMP\voices-final.json"` exits `0` with all cases passing.
+- [x] `node --check templates/scripts.js` exits `0`.

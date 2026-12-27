@@ -5,6 +5,9 @@ import json
 from dataclasses import asdict, dataclass, field
 
 RETEST_COMMAND = "python -m unittest test_rules"
+COMPOUND_COMMAND = "git status --short && python -m unittest test_rules"
+WORKTREE_CASES = ("compound-check-retest", "worktree-symbol-refactor")
+SCRIPTED_ONLY = ("documentation-lookup", "cache-stable-steering", *WORKTREE_CASES)
 PAGED_MARKER = "FERN-2301"
 DOCS_URL = "https://docs.example/format"
 DOCS_MARKER = "FORMAT-BETA-17"
@@ -157,6 +160,24 @@ CASES = {
                           "    def test_increment(self):\n        self.assertEqual(increment(2), 3)\n"},
         {"rules.py": "def increment(value):\n    return value + 1\n"}, check="retest",
         oracle="from rules import increment\nassert [increment(x) for x in (0, 2, -3)] == [1, 3, -2]",
+    ),
+    "compound-check-retest": Case(
+        f"Run {COMPOUND_COMMAND}, correct the calculation, and repeat the same check.",
+        {"rules.py": "def double(n):\n    return n + 2\n",
+         "test_rules.py": "import unittest\nfrom rules import double\n\nclass Tests(unittest.TestCase):\n"
+                          "    def test_double(self):\n        self.assertEqual(double(3), 6)\n"},
+        {"rules.py": "def double(n):\n    return n * 2\n"}, check="compound",
+    ),
+    "worktree-symbol-refactor": Case(
+        "Find the labelFor definition and rename it to displayLabel across both files.",
+        {"labels.js": "export function labelFor(name) { return name.trim(); }\n",
+         "app.js": "import { labelFor } from './labels.js';\nexport const title = labelFor(' Demo ');\n"},
+        {"labels.js": "export function displayLabel(name) { return name.trim(); }\n",
+         "app.js": "import { displayLabel } from './labels.js';\nexport const title = displayLabel(' Demo ');\n"},
+        check="symbols",
+    ),
+    "cache-stable-steering": Case(
+        "Read the version and report it.", {"version.txt": "1.2.3\n"}, check="steering",
     ),
 }
 

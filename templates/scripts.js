@@ -2395,13 +2395,19 @@ async function showReview(id, page = 0) {
 
 byId("reviewIndependent").onclick = async () => {
   const review = displayedReview;
-  if (!window.confirm("Send the task request, checks and first pending patch page to " +
-      viewedTask.provider + " / " + viewedTask.model + " for an independent review?")) return;
+  if (!window.confirm("Send the task request, checks, file and commit lists, diffstat and up to 96,000 characters of the pending patch to " +
+      viewedTask.provider + " / " + review.review_model + " for an independent review?")) return;
   const out = byId("reviewFindings");
   out.textContent = "Reviewing…";
   try {
-    const result = await api("/api/tasks/"+review.id+"/critique",{tip:review.tip});
-    if (review === displayedReview) out.textContent = (result.partial ? "Partial diff · " : "") + result.text;
+    const result = await api("/api/tasks/"+review.id+"/critique", {tip:review.tip, model:review.review_model});
+    if (review !== displayedReview) return;
+    const notes = [];
+    if (result.partial) notes.push("Partial patch review");
+    if (result.incomplete.length) notes.push("May be incomplete · " + result.incomplete.join(", "));
+    if (result.omitted.length) notes.push("Omitted · " + result.omitted.join(", "));
+    if (result.binary.length) notes.push("Binary contents unavailable · " + result.binary.join(", "));
+    out.textContent = [...notes, result.text].join("\n\n");
   } catch (err) { out.textContent = err.message; }
 };
 byId("reviewScope").onchange = () => run(() => showReview(taskId));

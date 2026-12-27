@@ -9,7 +9,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from evals.cases import CASES, EXPLORER_CASES, fixture_revision
+from evals.cases import CASES, EXPLORER_CASES, SCRIPTED_ONLY, WORKTREE_CASES, fixture_revision
 from evals.verify import verify
 from git_tools import git
 from process_tools import ProcessTimeout, bounded_process, scrub_environment
@@ -74,13 +74,21 @@ def run_case(case_id, repeat, settings):
         record["raw_token_budget"] = settings["raw_token_budget"]
     with tempfile.TemporaryDirectory(prefix="voices-eval-") as directory:
         control = Path(directory).resolve()
-        project = control / "project"
+        origin = control / "project"
+        project = origin / "src" if case_id in WORKTREE_CASES else origin
         for relative, content in case.files.items():
             path = project / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content.encode("utf-8"))
         request = {**settings, "case": case_id, "project": str(project)}
         try:
+            if case_id in WORKTREE_CASES:
+                hooks = control / "empty-hooks"
+                hooks.mkdir()
+                for args in (["init"], ["config", "core.autocrlf", "false"], ["add", "src"],
+                             ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                              "commit", "-m", "Fixture"]):
+                    git(origin, args, lambda: None, hooks_dir=hooks)
             with tempfile.TemporaryFile(dir=control) as stream:
                 stream.write(json.dumps(request).encode("utf-8"))
                 stream.seek(0)
@@ -104,6 +112,7 @@ def run_case(case_id, repeat, settings):
                 record.update(result=result, verifier=outcome, verifier_reason=reason, failure_category=failure,
                               passed=failure is None, rounds=task["rounds"], tokens=task["tokens"],
                               model_usage=task.get("model_usage", []),
+                              cost_usd=task.get("cost_usd"), cache_hit_ratio=task.get("cache_hit_ratio"),
                               trace=task["trace"], tool_failures=task["tool_failures"], stop_reason=task["stop_reason"],
                               tools=dict(sorted(Counter(item["name"] for item in task["evidence"]).items())))
         except ProcessTimeout:
@@ -170,7 +179,7 @@ def main(argv=None):
     defaults = EXPLORER_CASES if args.exploration else CASES
     unavailable = {}
     if live:
-        unavailable["documentation-lookup"] = "The documentation lookup is a scripted fixture."
+        unavailable.update({key: f"{key} is a scripted fixture." for key in SCRIPTED_ONLY})
         if not args.trust_project_code:
             unavailable["test-fix-retest"] = "The live test-fix-retest case requires --trust-project-code."
     cases = list(dict.fromkeys(args.case or [case for case in defaults if case not in unavailable]))

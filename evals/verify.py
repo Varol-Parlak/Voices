@@ -1,6 +1,7 @@
 """Verify observable outcomes from outside the editable fixture."""
 
 import ast
+import math
 import os
 import re
 import sys
@@ -67,6 +68,14 @@ def verify(case, project, control, task, *, trust_project_code=False):
     """Return a verifier outcome and reason independent of the task's status."""
     try:
         actual = snapshot(project)
+        if case.check in ("compound", "symbols"):
+            if actual != {name: text.encode() for name, text in case.files.items()}:
+                return "fail", "The original checkout changed."
+            checkouts = list((control / "trees").glob("*/src"))
+            if len(checkouts) != 1 or checkouts[0].resolve() != checkouts[0] or not checkouts[0].is_dir():
+                return "fail", "Expected one private task checkout."
+            project = checkouts[0]
+            actual = snapshot(project)
     except (OSError, ValueError) as exc:
         return "fail", f"Could not safely inspect fixture ({type(exc).__name__})."
     expected = {name: content.encode("utf-8") for name, content in {**case.files, **case.expected_edits}.items()}
@@ -110,6 +119,17 @@ def verify(case, project, control, task, *, trust_project_code=False):
             return "fail", "The answer or observed paging did not reach the final marker."
     if case.check == "retest" and not retested(evidence):
         return "fail", "Expected a failed check, a fix, and a passing repeat in that order."
+    if case.check == "compound" and not retested(
+            [dict(event, is_retest_command=event.get("compound_auto")) for event in evidence]):
+        return "fail", "Expected auto-approved compound checks before and after the fix."
+    if case.check == "symbols" and (not evidence or evidence[0].get("definition") != "labels.js" or
+            {e.get("changed") for e in evidence if e["name"] == "multi_edit"} != set(case.expected_edits)):
+        return "fail", "Expected navigation to the definition followed by both multi-edits."
+    if case.check == "steering" and not (
+            task.get("stable_prefix") and answer == "v1.2.3" and task["tokens"]["total"] == 360
+            and task.get("cache_hit_ratio") == 0.6 and math.isclose(task.get("cost_usd") or 0, 0.000378)
+            and any(e["name"] == "read_file" and e.get("path") == "version.txt" for e in evidence)):
+        return "fail", "Expected stable framing, steering and accurate Flex cost and cache totals."
     markers = {
         "broad-investigation": ("ALDER-PRIMARY", "WILLOW-RETRY", "BIRCH-FORMAT"),
         "small-investigation": ("CEDAR-SAFE",),

@@ -131,9 +131,9 @@ SPECS = {spec.name: spec for spec in (
         "mobile":Param("boolean","Mobile viewport",required=False,default=False),
         "screenshot":Param("boolean","Include a screenshot in the next model turn",required=False,default=False),
         "steps":Param("array","Ordered interactions",required=False,default=[],maximum=12,items=Param("object","Step",items={
-            "action":Param("string","Operation",enum=("click","fill","expect")),
+            "action":Param("string","Operation",enum=("click","fill","expect","press","select","wait")),
             "selector":Param("string","CSS selector",min_length=1,max_length=300),
-            "value":Param("string","Input or expected text",required=False,default="",max_length=1000),
+            "value":Param("string","Input, expected text, key or option value",required=False,default="",max_length=1000),
         })),
     },EDIT_MODE),
     ToolSpec("ask_user", "Pause to ask a necessary clarification. Never use for permissions.", {

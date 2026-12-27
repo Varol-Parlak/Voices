@@ -4,7 +4,8 @@ import json
 import sys
 from pathlib import Path
 
-from evals.cases import CASES, DOCS_MARKER, DOCS_URL, PAGED_MARKER, RETEST_COMMAND, SKILL_MARKER, SKILL_NAME
+from evals.cases import (CASES, COMPOUND_COMMAND, DOCS_MARKER, DOCS_URL, PAGED_MARKER, RETEST_COMMAND,
+                         SKILL_MARKER, SKILL_NAME)
 from explorers import SYSTEM as EXPLORER_SYSTEM
 from providers import ModelTurn
 from task_runtime import USAGE_KEYS
@@ -44,10 +45,18 @@ def scripted_model(case, exploration=False):
         call("use_skill", name=SKILL_NAME)
     if case.check == "retest":
         call("run_command", command=RETEST_COMMAND)
+    if case.check == "compound":
+        call("run_command", command=COMPOUND_COMMAND)
+    if case.check == "symbols":
+        call("navigate_code", path="app.js", line=2, column=23, operation="definition")
     for path, content in case.expected_edits.items():
         if path in case.files:
             call("read_file", path=path)
-        if case.check == "dependent":
+        if case.check == "compound":
+            call("edit_file", path=path, old_text="n + 2", new_text="n * 2")
+        elif case.check == "symbols":
+            call("multi_edit", path=path, edits=[dict(old_text="labelFor", new_text="displayLabel", replace_all=True)])
+        elif case.check == "dependent":
             call("multi_edit", path=path, edits=[
                 {"old_text": "mode=fast", "new_text": "mode=safe"},
                 {"old_text": "retry=0", "new_text": "retry=2"},
@@ -59,6 +68,8 @@ def scripted_model(case, exploration=False):
     if case.check == "retest":
         call("run_command", command=RETEST_COMMAND)
         answer = "The first test failed. The test passed after correcting increment."
+    if case.check == "compound":
+        call("run_command", command=COMPOUND_COMMAND)
     script = iter(turns)
 
     def turn(_provider, _model, system, messages, tools, emit, checkpoint, _output, **_options):
@@ -94,11 +105,14 @@ def scripted_model(case, exploration=False):
 def task_evidence(events):
     evidence = []
     commands = {}
+    auto = set()
     for event in events:
         data = event["data"]
         if event["kind"] == "tool_started" and data["call"]["name"] == "run_command":
             call = data["call"]
             commands[data["id"]] = call.get("args", call.get("arguments", {})).get("command")
+            if data.get("auto", {}).get("reason") == "built-in: safe worktree check":
+                auto.add(data["id"])
         if event["kind"] == "tool_result":
             result = {key: data[key] for key in ("path", "start_line", "end_line", "changed", "exit_code",
                                               "untrusted", "status", "skill")
@@ -106,6 +120,9 @@ def task_evidence(events):
             result["name"] = data["name"] if data["name"] in SPECS else "unknown"
             if data["id"] in commands:
                 result["is_retest_command"] = commands[data["id"]] == RETEST_COMMAND
+                result["compound_auto"] = commands[data["id"]] == COMPOUND_COMMAND and data["id"] in auto
+            if data["name"] == "navigate_code" and data.get("locations"):
+                result["definition"] = data["locations"][0]["path"]
             evidence.append(result)
     return evidence
 
@@ -150,22 +167,30 @@ def fixture_documentation(url, _deadline, checkpoint, *, output_limit):
             "untrusted": True, "truncated": output_limit < len(DOCS_MARKER)}
 
 
-def main():
-    request = json.load(sys.stdin.buffer)
-    case = CASES[request["case"]]
+def run(request, case):
     scripted = request["provider"] == "scripted"
     exploration = request.get("exploration") == "on"
     command = RETEST_COMMAND if case.check == "retest" and (scripted or request["trust_project_code"]) else None
-    task = run_headless(
+    if scripted and case.check == "steering":
+        from evals.scripted import steering_run
+        return steering_run(request, case)
+    return run_headless(
         {"project": request["project"], "provider": request["provider"], "model": request["model"],
          "mode": "edit", "prompt": case.prompt, "flex": request["tier"] == "flex",
          "exploration": exploration, "explorer_model": request.get("explorer_model")},
         prefixes=(command,) if command else (), max_total_tokens=request["max_total_tokens"], seed=request["seed"],
         model_request=scripted_model(case, exploration) if scripted else None, eval_mode=True, exact_command=command,
+        worktree_auto=scripted and case.check == "compound",
         raw_token_budget=request.get("raw_token_budget"),
         state_parent=Path.cwd(), documentation_fixture=(DOCS_URL, fixture_documentation)
         if scripted and case.check == "documentation-lookup" else None,
     )
+
+
+def main():
+    request = json.load(sys.stdin.buffer)
+    case = CASES[request["case"]]
+    task = run(request, case)
     events = task.pop("events")
     task["evidence"] = task_evidence(events)
     task.update(diagnostics(events, task["status"]))

@@ -2,7 +2,7 @@
 
 Voices is a local web app for chat and coding tasks. It uses Ollama on your computer by default. It also supports Gemini and [optional OpenAI, Anthropic and compatible endpoints](INTEGRATIONS.md).
 
-Voices runs project tools and stores tasks on your computer. When you select Gemini, it sends your prompt, recent history for that project and provider, the selected voice, any enabled project context, and tool results used by that task to Google.
+Voices runs project tools and stores tasks on your computer. When you select Gemini, it sends your prompt, recent history for that conversation and project (including turns from other providers), the selected voice, any enabled project context, and tool results used by that task to Google.
 
 Other configured endpoints receive the corresponding selected task data. Selecting an external model can share project contents, memory notes, screenshots and images with its operator. Keep keys in the private app environment.
 
@@ -11,11 +11,11 @@ Other configured endpoints receive the corresponding selected task data. Selecti
 - **Projects** shows each folder by name. Use the new chat button beside a folder to start a conversation there. The **⋯** menu opens the folder in File Explorer on Windows or removes it from Voices. Removing a project keeps its files and chats. You can still find those chats in **Recent** and re-add the same folder to group them again.
 - **Recent** lists conversations across folders. Opening a chat loads ten turns at a time. Rename, pin, archive and restore from the chat controls. To switch projects, start fresh or copy the last request into an editable draft.
 - Git edit conversations keep a private checkout. Follow-up reads see the same edits. Review changes before applying to your main checkout. An old turn is a checkpoint. If Voices detects a conflict, inspect the checkout and refresh the comparison. Archive preserves work. Discard releases a workspace.
-- Use **Steer now** for a correction, **Queue next** for a follow-up, and **Stop** to interrupt. Pending questions and approvals are separate. **Memory** controls explicit personal, project and chat notes. Ordinary history stays within a provider and conversation.
-- Use the project menu to enable **Delegate work**. Research, test inspection and review specialists are read-only. Up to two writers each receive one visible UTF-8 file and instructions. They share the parent budget and draft in private temporary folders. Review each diff separately. The merge refuses a changed base revision. The main agent remains responsible for tests.
+- Use **Steer now** for a correction, **Queue next** for a follow-up, and **Stop** to interrupt. Pending questions and approvals are separate. **Memory** controls explicit personal, project and chat notes. Switching providers preserves conversation history. Start a new chat to keep earlier turns private.
+- Use the project menu to enable **Delegate work**. Research, test inspection and review specialists are read-only. Up to two writers each receive one visible UTF-8 file and instructions. They share the parent budget and propose ordered edits or full rewrites in private temporary folders. Voices checks Python, JSON and TOML syntax before review. Review each diff separately. The merge refuses a changed base revision. The main agent remains responsible for tests.
 - **Jobs** shows active and recent tasks and chat-owned processes. Local commands run with your account's permissions. Local process input is line-based. Docker sessions support logs and stop. A process whose identity cannot be confirmed after a restart is marked interrupted.
-- **Jobs → Schedules** runs local Ollama workflows with only file listing, reading, glob and grep. Each job has a required interval and run count, a five-minute allowance and a 16,000-token threshold per run. A final model call can overshoot. First execution is after one interval. Missed intervals coalesce on launch. A stopped schedule prevents future runs. Stop an active task separately. Reuse a workflow in the selected project by loading it into the form.
-- **Jobs → Diagnostics** shows recent local timing, budget, approval and verification metadata. Traces default to 14 days. Select the erase option and apply it to remove traces and disable future recording. This does not delete chats, task events or the schedule audit records. Optional VOICES_PRICES in .env maps provider/model to input and output USD rates per million tokens, for example `{"ollama/demo":[0,0]}`. Estimates cover recorded lead calls and exclude discounts and separate worker requests.
+- **Jobs → Schedules** runs Ollama or Gemini workflows with only file listing, reading, glob and grep. Selecting Gemini sends task data to Google and enables Flex by default. Each job has a required interval and run count, a five-minute allowance and a 16,000-token threshold per run. A final model call can overshoot. First execution is after one interval. Missed intervals coalesce on launch. A stopped schedule prevents future runs. Stop an active task separately. Reuse a workflow in the selected project by loading it into the form.
+- **Jobs → Diagnostics** shows recent local timing, budget, approval and verification metadata. Traces default to 14 days. Select the erase option and apply it to remove traces and disable future recording. This does not delete chats, task events or the schedule audit records. See [task limits and usage](#task-limits-and-usage) for pricing overrides.
 
 ### Checks and policy
 
@@ -28,7 +28,7 @@ Put an ordered array in the project's .voices/checks.json, for example
 ]
 ```
 
-Existing .voices/verify.txt remains supported. Commands still go through runner permissions. Browser checks require a local, approved loopback URL and an installed Edge browser on Windows or Playwright Chromium on other platforms. Code navigation uses Python LSP with a bounded text fallback. Independent patch review sees the first pending diff page.
+Existing .voices/verify.txt remains supported. Commands still go through runner permissions. Browser checks require a local, approved loopback URL and an installed Edge browser on Windows or Playwright Chromium on other platforms. Checks can click, fill, press keys, select options, wait for visibility and expect text. WebSockets must use the approved host and port. Independent review includes checks, commits, file names, diffstat and up to 96,000 characters of the pending patch. Review omitted, incomplete and binary files separately.
 
 The private memory/integrations.json file described in [Integrations](INTEGRATIONS.md) also accepts a hooks object under a project entry. For example, `"hooks":{"before":{"deny":["start_process"],"audit":["run_command"]},"after":{"audit":["write_file"]}}`. These declarative hooks can deny a main task tool or record an event. They cannot grant access, execute scripts or sandbox a local command.
 
@@ -52,7 +52,7 @@ Choose a chat provider. Use a model that supports tools for project tasks.
 - **Ollama** works without a `.env`. Start Ollama locally and run `ollama pull llama3.1:8b`.
 - **Gemini** uses `.env` in the checkout. Open **Settings** to enter your API key and a comma-separated list of model IDs available to your API project. For terminal setup, copy `.env.example` to `.env` and edit `GEMINI_API_KEY` and `VOICES_GEMINI_MODELS`. Keep the key out of Git.
 
-For optional indexed project context, start Ollama and run `ollama pull nomic-embed-text`, regardless of which provider handles chat. The structured file search tools work without embeddings. For image analysis, run `ollama pull minicpm-v`.
+With project context enabled, Git worktrees use local AST and BM25 search over the current checkout. Other folders fall back to it when the optional Ollama index has no usable match. For embeddings, run `ollama pull nomic-embed-text`. Python navigation reuses up to two filtered snapshots and closes servers after 90 seconds idle. For local image analysis, run `ollama pull minicpm-v`. Images go to Gemini only when you select Gemini.
 
 ```powershell
 .\.venv\Scripts\python.exe server.py
@@ -112,11 +112,11 @@ Structured file tools, Git views and indexed context hide credential files, priv
 
 1. Select a project, provider, and model. **Read only** offers `list_files`, paged `read_file`, `glob`, `grep`, `git_status`, `git_diff`, `git_log`, `git_show`, and `update_plan`. **Edit files** adds `edit_file`, `multi_edit`, `apply_patch`, `write_file`, `delete_file`, and `run_command`.
 2. Enter a request. Git edit tasks start in a private worktree from the recorded commit. Open task activity to inspect tool calls, command output, and diffs. Voices tracks file reads and revisions per task. Read an existing file before editing or overwriting it. `multi_edit` applies its replacements in order and saves only when every edit matches. `edit_file` can match changes in indentation or trailing whitespace and shows nearby lines when the text differs. `apply_patch` accepts exact unified diff hunks for one existing file and uses the same read, revision and undo tracking.
-3. Review commands in the approval card. **Approve once** authorizes the action. **Allow for this task** saves a command prefix until the task ends. **Always allow** saves the shown prefix for this project. Use **Command rules** to review and remove saved prefixes. The built-in allowlist only covers the shell built-in for printing the working directory. Deletion always requires approval.
+3. Review commands in the approval card. **Approve once** authorizes the action. **Allow for this task** saves a command prefix until the task ends. **Always allow** saves the shown prefix for this project. Use **Command rules** to review and remove saved prefixes. In local Git edit worktrees, **Command rules** also controls automatic approval of recognized tests, lint, builds and read-only Git checks. It starts enabled per project. Disable it before working with untrusted projects because tests and package scripts can run project code with your account permissions. Deletion always requires approval.
 4. Use **Stop** to cancel and **Continue** to resume a cancelled or interrupted task. Round, time, and task-token limits interrupt work and Continue grants a fresh allowance. If a prior command or edit may have run before an interruption, Voices reports the uncertainty and asks the model to inspect the current state.
 5. For finished Git edit tasks, open **View diff** and decide whether to apply, keep, or discard the worktree. Use **Undo file changes** on legacy and non-Git tasks to restore changes recorded by their file tools. Voices checks recorded revisions before restoring files.
 
-Shell commands start in the task's execution folder and run with your account permissions. An approved local command can still access other folders on your computer. Compound commands and ambiguous quoting ask each time. Remembered rules match whole tokens, are stored in `memory/permissions.json`, and only apply to the selected project or task. The environment allowlist keeps ordinary toolchain settings. To add one, set `VOICES_ENV_PASSTHROUGH` to comma-separated variable names. Names containing `KEY`, `TOKEN`, `SECRET`, or `PASSWORD` are always dropped.
+Shell commands start in the task's execution folder and run with your account permissions. An approved local command can still access other folders on your computer. Ambiguous quoting, redirects, pipes, inline execution, package installation, network commands, history rewrites and outside paths require approval. Remembered rules match whole tokens, are stored in `memory/permissions.json`, and only apply to the selected project or task. The environment allowlist keeps ordinary toolchain settings. To add one, set `VOICES_ENV_PASSTHROUGH` to comma-separated variable names. Names containing `KEY`, `TOKEN`, `SECRET`, or `PASSWORD` are always dropped.
 
 For project tasks, Voices reads `AGENTS.md` from the Git root down to the selected folder. At each level it falls back to `GEMINI.md`, then `CLAUDE.md`. Closer instructions take precedence over parent instructions. User requests and built-in permission checks take precedence over project instructions. The task plan updates in place as work advances.
 
@@ -140,17 +140,17 @@ Open **Command runner** in the project menu. **Local** uses the desktop account.
 
 Docker receives the selected task folder at /workspace as a writable mount. The worktree Git pointer is masked when mounting the checkout root. Voices rejects links, special files and protected files within the mount. The container uses an unprivileged user, a read-only root filesystem, /tmp and the configured CPU, memory, process and time limits. Networking is disabled by default. Only enable bridge networking if you want approved commands to use it.
 
-Local shell commands with conditional operators require approval. In an offline Docker runner, Voices can remember the exact approved command, including eligible && and || chains. Denied segments take precedence. Changed runner settings invalidate the previous approval. The CLI honors the configured runner and defaults to rejecting commands requiring an interactive decision.
+Local `&&` and `||` chains run automatically only when every segment is authorized. For example, `ruff check . && python -m unittest` qualifies under the worktree setting. Direct folder edits have no automatic worktree checks. In an offline Docker runner, Voices can remember the exact approved command, including eligible && and || chains. Denied segments take precedence. Changed runner settings invalidate the previous approval. The CLI honors the configured runner and defaults to rejecting commands requiring an interactive decision.
 
 ## Project notes and task handoffs
 
 Open **Project notes** in the project menu to maintain up to 2,000 characters of project context. Web tasks receive the note as reference material. The current request and repository instructions take precedence. Approval comes from the normal policy.
 
-Follow-up requests in the same project, conversation and provider can see prior handoffs within the conversation history budget. Handoffs show recorded paths, command exit codes and the current worktree review state. Check the current checkout before relying on earlier changes.
+Follow-up requests in the same project and conversation can see prior handoffs within the conversation history budget. Handoffs show recorded paths, command exit codes and the current worktree review state. Check the current checkout before relying on earlier changes.
 
 ## Delegate project research
 
-Open **Read-only explorers** in the project menu and enable the feature before sending a task. Choose an explorer from the lead model's provider or use the lead model. Explorers share the task checkout and service tier. They can search and read code and Git history. The lead owns edits, commands, verification and the final answer.
+Open **Read-only explorers** in the project menu and enable the feature before sending a task. Choose an explorer from the lead model's provider. Otherwise Voices uses the configured Gemini helper when available, then the lead model. Explorers share the task checkout and service tier. They can search and read code and Git history. The lead owns edits, commands, verification and the final answer.
 
 Voices reserves part of the task token budget before starting explorations and includes reported explorer usage in the task totals. Each explorer's activity shows its model, tier, report and separate usage. Treat explorer reports as reference material and verify consequential findings.
 
@@ -182,10 +182,17 @@ The task worktree starts at the selected repository's committed HEAD. Uncommitte
 
 ## Task limits and usage
 
+Gemini streams answers on Standard and Flex. Expand **Thought process** to read available thought summaries separately. Voices freezes initial instructions, project hints and selected history for prefix caching. Later reads and edits supersede the initial snapshot. Steering arrives in order and survives compaction.
+
+The footer shows the cached share of reported input and estimated USD when rates are known. Voices prices thinking at the output rate, discounts cached input and halves the estimate for Gemini Flex. Family estimates use [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing). Override them for your model. Storage, external tools and independent reviews are outside the task estimate.
+
 The usage footer shows cumulative input, output, and cached tokens when the provider reports them, plus elapsed execution time, rounds, and the current context estimate. Context management drops older conversation exchanges, clears old tool results from the model request, and can request a handoff summary. Full tool results remain available in the activity history. A **Context compacted** notice appears when a summary replaces earlier messages.
 
 | Environment setting | Default |
 | --- | --- |
+| `VOICES_GEMINI_HELPER_MODEL` | Blank uses the lead model. Set a configured Gemini ID for compaction, default explorers, writers and independent review. Helpers inherit the selected tier. |
+| `VOICES_GEMINI_EXPLICIT_CACHE` | `off`. A positive token threshold such as `32768` enables 15-minute explicit caching of large system and tool prefixes on Standard. Unsupported requests fall back to ordinary generation. Storage fees may apply. |
+| `VOICES_PRICES` | Optional JSON such as `{"gemini/example":[2,8,0.2]}` for input, output and cached input USD per million tokens. A two-rate override prices cached input at 25% of the input rate. Ollama defaults to zero. |
 | `VOICES_MAX_ROUNDS` | 100 model rounds per run |
 | `VOICES_MAX_SECONDS` | 1800 seconds per run, excluding approval and Flex waits |
 | `VOICES_MAX_OUTPUT_TOKENS` | Gemini 32768, clamped to the discovered output limit. Ollama 4096 |
@@ -214,7 +221,7 @@ The tests and scripted evals run without Ollama or Gemini credentials. Keep Git 
 
 The CLI uses the web task engine with a private database and permission store per invocation. Git edit tasks retain review state in `memory/headless`. Use `.\.venv\Scripts\python.exe voices_cli.py review TASK_ID view` with the task ID printed by the run to inspect the checkpoint. Pass the displayed revisions to `review TASK_ID apply --tip TIP --head ORIGIN_HEAD`, use `keep --tip TIP` to retain the branch, or use `discard --tip TIP --confirm` to remove it. You can give the CLI an existing folder directly. Use `--tier flex` with Gemini when the model supports it. Use `--no-context` to skip optional indexed context for a registered project. Logs go to stderr, the final answer goes to stdout, and `--json` saves the outcome, usage and events. Treat that file as local task history because events can contain project excerpts and command output.
 
-The CLI rejects actions that require approval. For a command you trust, pass a whole-token prefix such as `--auto-approve-prefix "python -m unittest"`. The grant applies to that invocation, respects saved project deny rules, and cannot approve the file deletion tool or recognized deleting commands. Test modules and other granted programs run with your local account. Exit codes are `0` for a completed task, `1` for a task failure, `2` for invalid arguments or output errors, `3` for a task interrupted by its limits, and `130` for cancellation.
+The CLI rejects actions that require approval. For trusted local Git edit tasks, pass `--auto-approve-worktree` (alias `--worktree-auto`) to opt into automatic checks for that run. For a command you trust, pass a whole-token prefix such as `--auto-approve-prefix "python -m unittest"`. The grant applies to that invocation, respects saved project deny rules, and cannot approve the file deletion tool or recognized deleting commands. Test modules and other granted programs run with your local account. Exit codes are `0` for a completed task, `1` for a task failure, `2` for invalid arguments or output errors, `3` for a task interrupted by its limits, and `130` for cancellation.
 
 ## Replay and compare evals
 
@@ -223,6 +230,8 @@ The CLI rejects actions that require approval. For a command you trust, pass a w
 .\.venv\Scripts\python.exe -m evals.run --output offline-b.json
 .\.venv\Scripts\python.exe -m evals.compare offline-a.json offline-b.json
 ```
+
+The 20 offline cases include `compound-check-retest`, `worktree-symbol-refactor` and `cache-stable-steering`. These three scripted fixtures check private Git edits, command approvals, symbol navigation, steering and usage without cloud calls.
 
 Use `--list` to list cases, pass `--case NAME` for each case to run, and set `--repeats` to repeat them on fresh fixtures. The default scripted provider exercises real task tools and the verifier offline. Eval runs use their fixture verifier in place of the project verification gate. Use `--case skill-guidance --case untrusted-project-skill` to replay the skill-loading and approval cases. Reports record the verifier outcome separately from task completion, along with case revision, task rounds, tool counts, latency and usage. A token category is `null` if any model turn omitted it. A dirty harness revision carries a `+dirty` suffix. Comparison pairs repeats with the same fixture revision and marks missing pairs and incompatible verifier modes.
 
@@ -270,4 +279,4 @@ Open http://127.0.0.1:5500 and use **Add project** to register the printed scrat
 
 > Find where task limits are defined and add a new `VOICES_FOO` env var with a unit test, then run the tests. Run the same test command a second time to verify the saved approval.
 
-Expect a task plan, search and read activity, and successful edits without supplying a revision hash. On the first test run, click **Always allow** for the suggested command prefix. The second run should show an **Auto-approved** badge. The usage footer should show token counts, and the final answer should report both test results. Use **Command rules** to remove the saved prefix when finished.
+Expect a task plan, search and read activity, and successful edits without supplying a revision hash. Both test runs should show an **Auto-approved** badge with the worktree setting enabled. To test saved prefixes, disable that setting before starting and choose **Always allow** on the first run. The usage footer should show token counts, and the final answer should report both test results. Use **Command rules** to remove the saved prefix when finished.

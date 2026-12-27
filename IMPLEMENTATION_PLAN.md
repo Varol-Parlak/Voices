@@ -7,14 +7,22 @@
 | Projects | Indexed folder counts, paged chats and transcripts, management, conversation workspaces, branch and review | Reconnect the original directory or register a new folder. Changing project can copy the last request. Old independent checkouts retain their reviews. |
 | Control | Steering, questions, queued turns and restart recovery | A command already dispatched can have side effects. |
 | Processes | Local line input, job logs, tree stop, Docker runner integration | No full terminal emulation. Docker daemon unavailable for a live trial. |
-| Checks | Project stages, approved browser steps, image input, independent review | Browser state lasts one check. Review covers the first pending diff page. |
-| Context | Scoped memory, workspace excerpts, current-file verification, Python LSP | Bounded source snapshots, text fallback for other languages. History is provider-specific. |
+| Checks | Project stages, approved browser steps, image input, independent review | Browser state lasts one check. Review covers 96,000 patch characters and flags incomplete or omitted files. |
+| Context | Scoped memory, workspace excerpts, current-file verification, Python LSP | Bounded source snapshots, text fallback for other languages. Project and conversation boundaries persist across provider switches. |
 | Providers | Streamed HTTP adapters, declared capabilities, bounded approved search and MCP reads | Simulated HTTP contracts tested. No live cloud credentials used. |
-| Delegation | Read specialists, two isolated file workers, read-only schedules, policy hooks, traces | Desktop or server must be running. Hooks are declarative. Prices are user-supplied estimates. |
+| Delegation | Read specialists, two isolated file workers, read-only schedules, policy hooks, traces | Desktop or server must be running. Hooks are declarative. Price estimates use family defaults or user overrides. |
+
+### Gemini daily-driver sprint
+
+- Local Git worktrees can auto-approve recognized checks. Each conditional segment needs authorization. Headless runs opt in with `--auto-approve-worktree`. Scripts retain account permissions.
+- Gemini keeps its request prefix stable, streams Flex answers and separate thought summaries, and reports cache share and estimated USD. `VOICES_PRICES` overrides rates. `VOICES_GEMINI_EXPLICIT_CACHE` enables optional Standard-tier caching.
+- `VOICES_GEMINI_HELPER_MODEL` routes summaries, default explorers, writers and critique. Read-only schedules support Gemini with Flex enabled by default alongside existing Ollama schedules.
+- AST/BM25 search works without Ollama on filtered checkout files. Python navigation reuses bounded snapshots. Workers propose ordered edits, and browser checks support same-origin live reload.
+- The offline suite has 20 scenarios. The additions exercise compound retesting, a cross-file worktree rename and cache-stable steering. Gemini responses are simulated. See the [sprint checklist](SPRINT_PLAN.md) and [settings](README.md#task-limits-and-usage).
 
 ### Recorded release checks
 
-The scripted baseline has 17 scenarios. The Edge benchmark covers empty history, 500 chats and a 500-turn chat, including keyboard expansion, search, lazy history and collapsed sidebar requests. The native Windows smoke test used a separate temporary database and measured the window center within one pixel of the display work area. No system reboot was performed. The final hidden WebView run showed the window at 1.51 s and loaded the document at 3.03 s with ten seeded chats and a stubbed watcher. These are synthetic measurements. The final Python suite passed 155 tests with one optional browser test skipped and then passed separately in Edge. JavaScript syntax and all 17 scripted scenarios passed.
+The earlier scripted baseline had 17 scenarios. The Edge benchmark covers empty history, 500 chats and a 500-turn chat, including keyboard expansion, search, lazy history and collapsed sidebar requests. The native Windows smoke test used a separate temporary database and measured the window center within one pixel of the display work area. No system reboot was performed. The final hidden WebView run showed the window at 1.51 s and loaded the document at 3.03 s with ten seeded chats and a stubbed watcher. These are synthetic measurements. The final Python suite passed 155 tests with one optional browser test skipped and then passed separately in Edge. JavaScript syntax and all 17 scripted scenarios passed.
 
 | History | Composer first / reload (ms) | Sidebar first / reload (ms) | Transferred first / reload (bytes) |
 | --- | --- | --- | --- |
@@ -182,7 +190,7 @@ The centered composer must appear before history queries finish. A collapsed sid
 
 ## Release checks for every phase
 
-- Run the Python suite, JavaScript syntax check and scripted evals. Add regression cases with each feature. Keep the current 17 scripted scenarios as the baseline.
+- Run the Python suite, JavaScript syntax check and scripted evals. Add regression cases with each feature. Keep the 20 scripted scenarios as the baseline.
 - Add real-model trials on disposable repositories with fixed budgets and repeated runs. Measure independently verified completion, regressions, human interventions, time and token cost. Report scripted and live results separately.
 - Measure cold and warm desktop startup separately. Track window shown, composer usable, sidebar ready, requests and bytes. Exercise empty history, 500 conversations, a very long chat and unavailable Ollama. Compare against the same machine and fixture before each release.
 - Test interruption, restart, duplicate requests, permission denial, unavailable dependencies and corrupted or missing workspace state. Preserve old data and provide a rollback path before enabling a new storage format by default.

@@ -38,7 +38,9 @@ class Workflows(unittest.TestCase):
                 data = json.loads(messages[-1]["content"])
                 self.assertEqual(data["content"], "old")
                 return ModelTurn(
-                    dict(role="assistant", content=json.dumps(dict(content=data["path"]))),
+                    dict(role="assistant", content=json.dumps(dict(edits=[
+                        dict(old_text="old", new_text=data["path"])
+                    ]))),
                     [],
                     dict(input=20, output=10, total=30),
                 )
@@ -83,6 +85,64 @@ class Workflows(unittest.TestCase):
         self.assertNotIn("one.txt", str(report))
         self.assertEqual(3, sum(t["kind"] == "approval" for t in report["entries"]))
         self.assertFalse(workflows.diagnostics(tasks, 0)["entries"])
+
+    def draft(self, path, proposal, *, truncated=False):
+        data = dict(provider="ollama", model="demo")
+        inputs = writing_workers.prepare(self.root, [dict(path=path, instructions="Change")], lambda: None, data)
+
+        def request(*args, **kwargs):
+            return ModelTurn(dict(content=json.dumps(proposal)), [], dict(input=30, output=5, total=35), truncated)
+
+        result = writing_workers.delegate(inputs, data, Limits.load("ollama"), lambda: None, request, lambda: None)
+        self.assertEqual(data["usage"]["total"], 35)
+        self.assertEqual(data["usage"]["reservation_charge"], 0)
+        return result["workers"][0], data["proposals"]
+
+    def test_worker_ordered_edits_preserve_newlines_and_check_revision(self):
+        path = self.root / "code.py"
+        path.write_bytes(b"a = 1\r\nb = 1\r\n")
+        result, proposals = self.draft(path.name, dict(edits=[
+            dict(old_text="= 1", new_text="= 2", replace_all=True),
+            dict(old_text="a = 2", new_text="a = 3"),
+        ]))
+        proposal = proposals[result["proposal"]]
+        self.assertEqual(proposal["content"], "a = 3\r\nb = 2\r\n")
+        self.assertIn("+a = 3", proposal["preview"])
+        self.assertEqual(path.read_bytes(), b"a = 1\r\nb = 1\r\n")
+        path.write_text("a = 42")
+        with self.assertRaisesRegex(ValueError, "conflict"):
+            writing_workers.verify(self.root, proposal, lambda: None)
+
+    def test_worker_rewrites_and_syntax_rejection(self):
+        for path, valid, invalid in (("code.py", "a = 1", "a ="), ("data.json", "{}", "{"),
+                                     ("config.toml", "x = true", "x =")):
+            with self.subTest(path=path):
+                result, proposals = self.draft(path, {"content": valid})
+                self.assertEqual(proposals[result["proposal"]]["content"], valid)
+                self.assertFalse((self.root / path).exists())
+                (self.root / path).write_text(valid)
+                result, proposals = self.draft(path, dict(edits=[dict(old_text=valid, new_text=invalid)]))
+                self.assertFalse(proposals)
+                self.assertIn("syntax", result["error"])
+                self.assertIn(path, result["error"])
+                self.assertEqual((self.root / path).read_text(), valid)
+                result, proposals = self.draft(path, {"content": valid + "\n"})
+                self.assertIn(result["proposal"], proposals)
+
+    def test_worker_rejects_partial_ambiguous_or_malformed_edits(self):
+        path = self.root / "settings.txt"
+        path.write_text("a a")
+        edit = dict(old_text="a", new_text="b")
+        for proposal in (dict(edits=[edit]), dict(edits=[dict(edit, replace_all=True), edit]),
+                         dict(edits=[]), dict(edits=[edit], content="bad"), dict(edits=[{}]),
+                         dict(content="\0"), dict(content=1), dict(content="é" * 256001)):
+            result, proposals = self.draft(path.name, proposal)
+            self.assertIn("error", result)
+            self.assertFalse(proposals)
+        result, proposals = self.draft(path.name, dict(content="partial"), truncated=True)
+        self.assertIn("Incomplete", result["error"])
+        self.assertFalse(proposals)
+        self.assertEqual(path.read_text(), "a a")
 
     def test_ownership_conflict_and_budget(self):
         job = dict(path="one.txt", instructions="Update")
