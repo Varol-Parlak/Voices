@@ -31,7 +31,8 @@ class PolicyTests(unittest.TestCase):
 
     def test_worktree_checks_are_narrow_and_opt_in(self):
         for windows in (True, False):
-            for command in ("python -m unittest discover", "pytest -q", "node --check app.js",
+            for command in ("python -m unittest discover", "python -m unittest discover -s tests -f",
+                            "pytest -q", "pytest -x -k login --tb=short --maxfail=1", "node --check app.js",
                             "ruff check . && python -m unittest", "ruff format --check .", "go test ./...",
                             "npm run typecheck", "cargo clippy", "dotnet build", "tsc --noEmit",
                             "git status --short", "isort --diff app.py", "black --check .", "vitest run"):

@@ -139,8 +139,15 @@ def worktree_safe_command(command, windows=None):
              "--strict", "--no-incremental", "--runInBand", "--no-restore", "--no-build",
              "--offline", "--locked", "--frozen", "--all-targets", "--all-features",
              "--short", "--stat", "--oneline", "--name-only", "--cached", "--staged",
-             "--porcelain", "--branch", "--show-toplevel", "--abbrev-ref", "--no-patch"}
+             "--porcelain", "--branch", "--show-toplevel", "--abbrev-ref", "--no-patch",
+             "-s", "--start-directory", "-p", "--pattern", "-t", "--top-level-directory",
+             "-f", "--failfast", "--catch", "-b", "--buffer", "-x", "--exitfirst", "-k",
+             "-l", "--showlocals", "--lf", "--last-failed", "--ff", "--failed-first",
+             "--nf", "--co", "--collect-only", "--tb"}
+    safe_kv = re.compile(r"--(?:tb=(?:auto|long|short|line|native|no)|(?:maxfail|durations)=\d+|color=(?:auto|yes|no))\Z")
     for arg in args:
+        if safe_kv.fullmatch(arg):
+            continue
         if not re.fullmatch(r"[\w./\\ +\-]+", arg) or arg.strip() != arg:
             return False
         if arg.startswith("-") and arg not in flags and not re.fullmatch(r"-\d+", arg):
