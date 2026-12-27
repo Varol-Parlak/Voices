@@ -15,7 +15,7 @@ import scoped_memory
 import workflows
 from turn_control import CONTROL_SCHEMA, TurnControl
 from conversation_store import Conversations, SCHEMA, backup_legacy, chat_for_write
-from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule
+from command_policy import Permissions, evaluate, headless_command, label, risk_flags, runner_rule, segments
 from command_runners import CommandRunners, settings as runner_settings
 from explorers import Explorers, MAX_CHILDREN, settle
 from gemini_thinking import thinking_value
@@ -617,7 +617,7 @@ class Tasks(TurnControl):
         if status == "completed":
             self._next_queued(task)
 
-    def _apply_policy(self, data, root, name, args, action):
+    def _apply_policy(self, data, root, name, args, action, worktree=False):
         command = args.get("command", "")
         rules = self.permissions.rules(root) if name == "run_command" else {}
         runner = action.get("runner")
@@ -625,11 +625,15 @@ class Tasks(TurnControl):
         if data.get("headless"):
             rules = {"deny": data.get("denials", [])}
             exact = data.get("exact_command")
-            if not headless_command(command) or (exact is not None and command != exact):
+            parsed = segments(command, os.name == "nt")
+            if not parsed or not all(headless_command(part) for part, _ in parsed):
+                grants = []
+            if exact is not None and command != exact:
+                worktree = False
                 grants = []
             if runner and runner["kind"] == "local" and runner.get("revision"):
                 grants = [{**rule, "runner": runner} for rule in grants]
-        decision, reason = evaluate(name, command, rules, grants, runner=runner)
+        decision, reason = evaluate(name, command, rules, grants, runner=runner, worktree=worktree)
         if decision == "allow":
             action.update(decision=True, auto={"reason": reason})
         elif decision == "deny":
@@ -764,9 +768,12 @@ class Tasks(TurnControl):
         verification = data.get("verification_command")
         profile = data.get("profile", [{"name":"Project check","command":verification}] if verification else [])
         checks = data.setdefault("checks",{})
+        worktree_auto = checkout is not None and (
+            data.get("worktree_auto", False) if data.get("headless") else self.permissions.worktree_auto(data["project"])
+        )
         available = schemas(
             mode, exploration=data.get("exploration", False), skills=bool(discover(root)),
-            headless=data.get("headless", False), commands=bool(data.get("grants")),
+            headless=data.get("headless", False), commands=bool(data.get("grants") or worktree_auto),
             documentation=data.get("documentation_fixture", False), fixture=data.get("fixture_eval", False),
         ) if root else []
         if available:
@@ -964,7 +971,10 @@ class Tasks(TurnControl):
                             if operation in ("input","start"):
                                 command = args.get("command",args.get("text",""))
                                 decision, reason = evaluate("run_command",command,self.permissions.rules(data["project"]),
-                                                            runner=runner)
+                                                            data.get("grants", []), runner=runner,
+                                                            worktree=worktree_auto)
+                                if operation == "start" and decision == "allow" and "decision" not in action:
+                                    action.update(decision=True, auto={"reason": reason})
                                 if decision == "deny":
                                     raise ValueError("Denied by " + reason)
                                 if "decision" not in action:
@@ -1000,7 +1010,7 @@ class Tasks(TurnControl):
                                 return None
                         else:
                             if name in APPROVED and "decision" not in action:
-                                self._apply_policy(data, data["project"], name, args, action)
+                                self._apply_policy(data, data["project"], name, args, action, worktree_auto)
                                 if "decision" not in action:
                                     self._wait_for_action(task, data, action, end - time.monotonic(), elapsed())
                                     return None

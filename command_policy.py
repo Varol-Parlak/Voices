@@ -49,7 +49,7 @@ def suggest_rule(command, windows=None):
     if not argv or argv[0].casefold() in DONT_REMEMBER:
         return None
     command_name = argv[0].casefold()
-    if inline_invocation(argv) or (len(argv) == 1 and command_name in INTERPRETERS):
+    if risky_segment(command, argv) or (len(argv) == 1 and command_name in INTERPRETERS):
         return None
     if command_name in ("python", "python3", "py") and argv[1:2] == ["-m"]:
         depth = 3
@@ -89,7 +89,92 @@ def segments(command, windows):
     return parsed if len(parsed) <= 8 and all(argv for _, argv in parsed) else None
 
 
-def evaluate(name, command="", rules=None, grants=(), windows=None, runner=None):
+PYTHON_CHECKS = set("""
+unittest pytest ruff mypy flake8 py_compile compileall doctest coverage evals.run evals.compare
+""".split())
+
+
+def risky_segment(command, argv):
+    # Inspect parsed tokens too, so quotes or a Windows executable suffix
+    # cannot hide a risky operation from the text-based approval hints.
+    name = argv[0].casefold()
+    if (name in DONT_REMEMBER or name in {"unlink", "shred", "remove-item", "ri", "clear-content",
+            "format", "robocopy", "rsync", "ftp", "sftp", "telnet", "invoke-restmethod"}
+            or inline_invocation(argv) or risk_flags(command) or risk_flags(" ".join(argv))):
+        return True
+    args = [arg.casefold() for arg in argv[1:]]
+    if name == "git" and args and args[0] not in {"status", "log", "diff", "show", "rev-parse"}:
+        return True
+    if name in {"npx", "pipx", "telnet", "socat", "nc", "sftp", "ftp"}:
+        return True
+    if any(arg in {"install", "uninstall", "remove", "delete", "publish", "download"} for arg in args):
+        return True
+    if name in {"npm", "pnpm", "yarn", "pip", "pip3", "cargo", "go", "dotnet", "uv"} and any(
+            arg in {"i", "add", "ci", "get", "restore", "update", "upgrade", "exec", "dlx"} for arg in args):
+        return True
+    for token in argv[1:]:
+        value = token.split("=", 1)[-1].strip()
+        if (value.startswith(("..", "/", "\\", "~", "@")) or ":" in value
+                or re.search(r"(?:^|[\\/])\.\.(?:[\\/]|$)", token)
+                or re.match(r"^-[a-zA-Z](?:\.\.|[\\/~])", token)):
+            return True
+    return False
+
+
+def worktree_safe_command(command, windows=None):
+    argv = tokenize(command, windows)
+    if not argv or risky_segment(command, argv):
+        return False
+    name, *args = argv
+    python = name in {"python", "python3", "py"}
+    if python:
+        if len(args) < 2 or args[0] != "-m" or args[1] not in PYTHON_CHECKS:
+            return False
+        name, args = args[1], args[2:]
+    # Permit only known check options. Unknown flags can select another
+    # executable, write output files, install dependencies or change scope.
+    flags = {"-m", "-v", "-vv", "-vvv", "-q", "--quiet", "--verbose", "--help", "--version",
+             "--", "--check", "--diff", "--check-only", "--noEmit", "--silent",
+             "--no-cache", "--no-color", "--no-fix", "--disable-warnings", "--maxfail",
+             "--strict", "--no-incremental", "--runInBand", "--no-restore", "--no-build",
+             "--offline", "--locked", "--frozen", "--all-targets", "--all-features",
+             "--short", "--stat", "--oneline", "--name-only", "--cached", "--staged",
+             "--porcelain", "--branch", "--show-toplevel", "--abbrev-ref", "--no-patch"}
+    for arg in args:
+        if not re.fullmatch(r"[\w./\\ +\-]+", arg) or arg.strip() != arg:
+            return False
+        if arg.startswith("-") and arg not in flags and not re.fullmatch(r"-\d+", arg):
+            return False
+    options = args[:args.index("--")] if "--" in args else args
+    first = args[0] if args else ""
+    if name == "ruff":
+        return first in {"check", "version"} or (first == "format" and "--check" in options)
+    if name in {"black", "isort"}:
+        return "--check" in options or "--diff" in options or (name == "isort" and "--check-only" in options)
+    if name == "tsc":
+        return "--noEmit" in options and "false" not in args
+    if name == "vitest":
+        return first == "run"
+    if name == "node":
+        return first == "--check" and len(args) > 1 and all(not a.startswith("-") for a in args[1:])
+    if name in {"npm", "pnpm", "yarn"}:
+        return first == "test" or (first == "run" and len(args) > 1 and
+                                   args[1] in {"test", "lint", "check", "typecheck", "build"})
+    if name == "coverage":
+        return not args or first in {"report", "--version"} or (
+            first == "run" and args[1:3] in (["-m", "pytest"], ["-m", "unittest"]))
+    if name == "cargo":
+        return first in {"test", "check", "clippy"}
+    if name == "go":
+        return first in {"test", "vet", "build"}
+    if name == "dotnet":
+        return first in {"test", "build"}
+    if name == "git":
+        return first in {"status", "diff", "log", "show", "rev-parse"}
+    return python or name in {"pytest", "mypy", "flake8", "pyright", "eslint", "jest"}
+
+
+def evaluate(name, command="", rules=None, grants=(), windows=None, runner=None, worktree=False):
     if name == "delete_file":
         return "ask", ""
     if name != "run_command":
@@ -104,20 +189,32 @@ def evaluate(name, command="", rules=None, grants=(), windows=None, runner=None)
         if any(matches(rule, argv) for _, argv in parsed):
             return "deny", f"rule: {label(rule)} (project)"
     scope = runner if runner and (docker or runner.get("revision")) else None
-    compound = len(parsed) > 1
-    for source, candidates in (("project", rules.get("allow", [])), ("task", grants)):
-        for rule in candidates:
-            if rule.get("runner") != scope:
-                continue
-            if rule.get("type") == "exact" and docker and rule.get("command") == command:
+    candidates = [(rule, source) for source, entries in (("project", rules.get("allow", [])), ("task", grants))
+                  for rule in entries if rule.get("runner") == scope]
+    if any(risky_segment(part, argv) for part, argv in parsed):
+        return "ask", ""
+    if docker:
+        for rule, source in candidates:
+            if rule.get("type") == "exact" and rule.get("command") == command:
                 return "allow", f"rule: {label(rule)} ({source})"
-            if not docker and not compound and matches(rule, parsed[0][1]) and not inline_invocation(parsed[0][1]):
-                return "allow", f"rule: {label(rule)} ({source})"
-    # Use only an exact shell built-in that prints the working directory. Git
-    # operations have dedicated structured tools with protected-path filtering.
-    if working_directory_command(command, windows):
-        return "allow", "built-in: working directory"
-    return "ask", ""
+        if working_directory_command(command, windows):
+            return "allow", "built-in: working directory"
+        return "ask", ""
+
+    reasons = []
+    for part, argv in parsed:
+        if working_directory_command(part, windows):
+            reasons.append("built-in: working directory")
+        elif worktree and worktree_safe_command(part, windows):
+            reasons.append("built-in: safe worktree check")
+        else:
+            for rule, source in candidates:
+                if matches(rule, argv):
+                    reasons.append(f"rule: {label(rule)} ({source})")
+                    break
+            else:
+                return "ask", ""
+    return "allow", ", ".join(dict.fromkeys(reasons))
 
 
 def working_directory_command(command, windows=None):
@@ -251,6 +348,19 @@ class Permissions:
                 rules["allow"].append(rule)
                 data["projects"].setdefault(key, {}).update(rules)
                 self._save(data)
+
+    def worktree_auto(self, project):
+        with RULE_LOCK:
+            value = self._load(recover=False)["projects"].get(self._key(project), {})
+            return value.get("worktree_auto", True) is True
+
+    def set_worktree_auto(self, project, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError("Expected a boolean worktree setting.")
+        with RULE_LOCK:
+            data = self._load(recover=False)
+            data["projects"].setdefault(self._key(project), {})["worktree_auto"] = enabled
+            self._save(data)
 
     def runner(self, project):
         with RULE_LOCK:

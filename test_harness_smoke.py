@@ -15,6 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from werkzeug.serving import make_server
 
+from command_policy import Permissions
 from providers import ModelTurn
 from server import create_app
 from test_support import mock_environment, launch_token, web_client
@@ -38,6 +39,7 @@ class HarnessSmokeTests(unittest.TestCase):
             for args in (["init"], ["add", "."],
                          ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "fixture"]):
                 subprocess.run([*git, *args], capture_output=True, check=True, timeout=15)
+            Permissions(private / "permissions.json").set_worktree_auto(project, False)
             app = create_app(private / "tasks.sqlite3", permissions=private / "permissions.json")
             self.run_scenario(project, self.connection(app))
 

@@ -104,6 +104,20 @@ class WorktreeTests(unittest.TestCase):
             "action": action, "tip": view["tip"], "head": view["origin_head"], "confirmed": confirm,
         })
 
+    def test_safe_check_defaults_and_headless_opt_in(self):
+        command = tool("run_command", command="python -m unittest")
+        with patch("tasks.request_turn", side_effect=[command, answer()]):
+            task = self.start()
+            self.wait_for(task, "completed")
+            self.assertIn("built-in: safe worktree check", self.client.get(
+                f"/api/tasks/{task}/events").get_data(as_text=True))
+        for enabled in (False, True):
+            data = dict(project=str(self.project), mode="edit", provider="ollama", model="fixture", prompt="Test")
+            with patch("tasks.request_turn", side_effect=[command, answer()]):
+                run = run_headless(data, worktree_auto=enabled, state_parent=self.root / "cli")
+            self.assertEqual(any(e["kind"] == "approval" for e in run["events"]), not enabled)
+            self.assertEqual("safe worktree check" in str(run["events"]), enabled)
+
     def test_dirty_nested_origin_and_shell_output_are_isolated(self):
         (self.project / "AGENTS.md").write_bytes(b"UNCOMMITTED-INSTRUCTIONS\n")
         self.source.write_bytes(b"dirty origin\n")

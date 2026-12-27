@@ -43,7 +43,7 @@ def usage_totals(usage):
     return {key: usage[key] if turns and observations.get(key) == turns else None for key in USAGE_KEYS}
 
 
-def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_request=None,
+def run_headless(data, *, prefixes=(), worktree_auto=False, max_total_tokens=None, seed=None, model_request=None,
                  eval_mode=False, exact_command=None, state_parent=None, on_event=lambda event: None,
                  documentation_fixture=None, raw_token_budget=None):
     config, system = prepare_task(
@@ -59,7 +59,7 @@ def run_headless(data, *, prefixes=(), max_total_tokens=None, seed=None, model_r
     permissions = Permissions(APP_DATA / "memory" / "permissions.json")
     denials = permissions.read_denials(config["project"]) if not eval_mode else []
     invocation_runner = permissions.runner(config["project"]) if not eval_mode else {"kind": "local"}
-    config.update(headless=True, fixture_eval=eval_mode, grants=grants, denials=denials,
+    config.update(headless=True, worktree_auto=worktree_auto, fixture_eval=eval_mode, grants=grants, denials=denials,
                   max_total_tokens=max_total_tokens, raw_token_budget=raw_token_budget,
                   documentation_fixture=bool(documentation_fixture),
                   seed=seed, exact_command=exact_command, invocation_runner=invocation_runner)
@@ -176,6 +176,7 @@ def main(argv=None):
     run.add_argument("--no-context", action="store_true")
     run.add_argument("--exploration", action="store_true")
     run.add_argument("--explorer-model", help="Optional explorer model from the selected provider.")
+    run.add_argument("--auto-approve-worktree", "--worktree-auto", action="store_true")
     run.add_argument("--auto-approve-prefix", action="append", default=[], metavar="COMMAND")
     run.add_argument("--max-total-tokens", type=nonnegative)
     run.add_argument("--seed", type=int)
@@ -207,7 +208,8 @@ def main(argv=None):
         parser.error("Flex is available only with Gemini.")
     data = {**vars(args), "flex": args.tier == "flex", "use_context": not args.no_context}
     try:
-        result = run_headless(data, prefixes=args.auto_approve_prefix, max_total_tokens=args.max_total_tokens,
+        result = run_headless(data, worktree_auto=args.auto_approve_worktree,
+                              prefixes=args.auto_approve_prefix, max_total_tokens=args.max_total_tokens,
                               seed=args.seed, on_event=log_event)
         if args.output:
             write_json(args.output, result)

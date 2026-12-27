@@ -1,4 +1,4 @@
-﻿"use strict";
+"use strict";
 
 const byId = id => document.getElementById(id);
 const appLayout = byId("appLayout");
@@ -1911,6 +1911,24 @@ byId("commandRulesBtn").addEventListener("click", () => run(async () => {
   byId("commandRulesProject").textContent = projectName(project);
   byId("commandRulesError").textContent = "";
   renderRules(project, result.rules);
+  const auto = byId("worktreeAuto");
+  auto.checked = result.worktree_auto;
+  auto.disabled = false;
+  auto.onchange = async () => {
+    const enabled = auto.checked;
+    auto.disabled = true;
+    byId("commandRulesError").textContent = "";
+    try {
+      await api("/api/permissions/settings", {project, worktree_auto: enabled}, "PUT");
+    } catch (error) {
+      if (state.project === project) {
+        auto.checked = !enabled;
+        byId("commandRulesError").textContent = error.message;
+      }
+    } finally {
+      auto.disabled = false;
+    }
+  };
   commandRulesDialog.showModal();
 }));
 

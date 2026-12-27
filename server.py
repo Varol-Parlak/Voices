@@ -286,7 +286,16 @@ def create_app(database=None, *, permissions=None, env_path=None):
     @app.get("/api/permissions")
     def permission_list():
         project = selected_project(request.args)
-        return jsonify(rules=tasks.permissions.listing(project))
+        return jsonify(rules=tasks.permissions.listing(project), worktree_auto=tasks.permissions.worktree_auto(project))
+
+    @app.put("/api/permissions/settings")
+    def permission_settings():
+        data = request.get_json()
+        if not isinstance(data, Mapping):
+            raise ValueError("Expected command settings.")
+        project = selected_project(data)
+        tasks.permissions.set_worktree_auto(project, data.get("worktree_auto"))
+        return jsonify(worktree_auto=data["worktree_auto"])
 
     @app.route("/api/memory", methods=["GET","PUT"])
     def memory_items():

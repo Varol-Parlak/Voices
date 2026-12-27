@@ -18,6 +18,57 @@ from task_tools import execute, validate
 
 
 class PolicyTests(unittest.TestCase):
+    def test_local_chains_require_every_segment(self):
+        for windows in (True, False):
+            first = suggest_rule("echo ready", windows)
+            second = suggest_rule("pytest tests", windows)
+            for op in ("&&", "||"):
+                command = f"echo ready {op} pytest tests"
+                for rules, expected in (({}, "ask"), ({"allow": [first]}, "allow"),
+                                        ({"allow": [first], "deny": [second]}, "deny")):
+                    self.assertEqual(evaluate("run_command", command, rules, [second], windows)[0], expected)
+                self.assertIsNone(suggest_rule(command, windows))
+
+    def test_worktree_checks_are_narrow_and_opt_in(self):
+        for windows in (True, False):
+            for command in ("python -m unittest discover", "pytest -q", "node --check app.js",
+                            "ruff check . && python -m unittest", "ruff format --check .", "go test ./...",
+                            "npm run typecheck", "cargo clippy", "dotnet build", "tsc --noEmit",
+                            "git status --short", "isort --diff app.py", "black --check .", "vitest run"):
+                with self.subTest(command=command, windows=windows):
+                    self.assertEqual(evaluate("run_command", command, windows=windows)[0], "ask")
+                    self.assertEqual(evaluate("run_command", command, windows=windows, worktree=True),
+                                     ("allow", "built-in: safe worktree check"))
+            for command in ("echo fixture > shell.txt", 'python -c "x"', "pip install foo", "rm file.txt",
+                            "git reset --hard", "pytest || git push", "node --check ../x", "pytest path/../x",
+                            "pytest /tmp", "ruff check --fix", "git diff --output=x", "python -m http.server",
+                            "npm install", "tsc", "isort .", "black .", "jest -u", "pytest | pytest",
+                            "node --check D:x", "python -m pip install x", "git show --ext-diff", "pytest &&"):
+                with self.subTest(command=command):
+                    self.assertEqual(evaluate("run_command", command, windows=windows, worktree=True)[0], "ask")
+            self.assertEqual(evaluate("run_command", "pytest && pytest tests",
+                {"deny": [suggest_rule("pytest tests", windows)]}, windows=windows, worktree=True)[0], "deny")
+
+    def test_sensitive_commands_are_never_remembered(self):
+        for command in ("git reset --hard", "npm i package", "python -m pip install example",
+                        "pytest --config=../test", "curl https://example.org", "git rm file"):
+            self.assertIsNone(suggest_rule(command))
+            rule = {"type": "prefix", "argv": command.split()[:1]}
+            self.assertEqual(evaluate("run_command", command, grants=[rule], worktree=True)[0], "ask")
+
+    def test_worktree_setting_persists_and_validates(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        store = root / "rules.json"
+        client = web_client(create_app(root / "tasks.db", permissions=store))
+        fields = {"project": str(root)}
+        with patch("server.project_options", return_value={str(root): "fixture"}):
+            self.assertTrue(client.get("/api/permissions", query_string=fields).json["worktree_auto"])
+            for value, status in (("false", 400), (False, 200)):
+                response = client.put("/api/permissions/settings", json=dict(fields, worktree_auto=value))
+                self.assertEqual(response.status_code, status)
+            self.assertFalse(Permissions(store).worktree_auto(root))
+            self.assertTrue(Permissions(store).worktree_auto(root.parent))
+
     def test_ambiguous_or_shell_syntax_cannot_match(self):
         for command in ("echo `x`", "a; b", "a && b", "a | b", "> file", "< file", "echo $(cmd)", "a\nb",
                         "a\rb", "echo %VAR%", "echo ^a", "echo !", 'echo "bad', "./pytest", r"C:\evil\pytest.exe"):
