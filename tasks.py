@@ -21,7 +21,7 @@ from explorers import Explorers, MAX_CHILDREN, settle
 from gemini_thinking import thinking_value
 from handoffs import NOTES_LIMIT, capture, describe
 from limits import LimitReached, Limits
-from providers import model_limits, request_turn, tool_messages, trim_pinned_results, user_message
+from providers import helper_model, model_limits, request_turn, tool_messages, trim_pinned_results, user_message
 from project_paths import APP_DATA, owned_worktree
 from context_budget import SUMMARY_SYSTEM, selected_request
 from verification import verification_profile
@@ -88,6 +88,7 @@ class Tasks(TurnControl):
                 CREATE INDEX IF NOT EXISTS task_explorers_parent ON task_explorers(parent);
             """)
             db.executescript(SCHEMA + CONTROL_SCHEMA + PROCESS_SCHEMA + scoped_memory.SCHEMA + workflows.SCHEMA)
+            workflows.migrate(db)
             for row in db.execute("SELECT id FROM tasks WHERE status IN ('queued','running','cancelling')"):
                 self._status(db, row["id"], "interrupted")
         self.worktrees = Worktrees(worktree_home or self.database.parent / "worktrees", self.transaction)
@@ -146,6 +147,10 @@ class Tasks(TurnControl):
     def emit(self, task, kind, payload):
         with self.transaction() as db:
             self._event(db, task, kind, payload)
+            if kind == "stream_reset":
+                # Keep the reset event for connected clients and omit failed output on replay.
+                db.execute("""DELETE FROM events WHERE task=? AND kind IN ('text','thought')
+                    AND id > (SELECT max(id) FROM events WHERE task=? AND kind='turn')""", (task, task))
 
     def event_page(self, task, after):
         """Read the status and the next page of events from one SQLite snapshot."""
@@ -176,6 +181,10 @@ class Tasks(TurnControl):
         result["cost_usd"] = result["usage"].get("cost_usd")
         result["cache_hit_ratio"] = result["usage"].get("cache_hit_ratio", 0)
         result["lead_usage"] = data.get("lead_usage", {})
+        result["model_usage"] = [{"role": role, "model": data.get(model_key, data["model"]), "usage": data[key]}
+                                 for role, model_key, key in (("summary", "helper_model", "summary_usage"),
+                                                             ("writer", "writer_model", "writer_usage"))
+                                 if key in data]
         result["exploration"] = bool(data.get("exploration"))
         result["explorer_model"] = data.get("explorer_model") or ""
         if result["exploration"]:
@@ -745,6 +754,8 @@ class Tasks(TurnControl):
         if data.get("max_total_tokens") is not None:
             limits = replace(limits, total=data["max_total_tokens"])
         remaining = data.get("remaining_seconds", limits.seconds)
+        if data.get("schedule"):
+            remaining = min(300, remaining)
         end = time.monotonic() + remaining
         previous_elapsed = data.get("elapsed", 0)
 
@@ -760,6 +771,8 @@ class Tasks(TurnControl):
         if root and (not root.is_dir() or (execution is None and str(root) != data["project"])):
             raise ValueError("The selected project folder has moved or is unavailable.")
         flex = provider == "gemini" and data.get("flex", False)
+        if "helper_model" not in data:
+            data["helper_model"] = helper_model(data)
         mode = data["mode"]
         if root and mode == "edit" and not data.get("fixture_eval") and "verification_command" not in data:
             profile = verification_profile(root)
@@ -824,7 +837,11 @@ class Tasks(TurnControl):
             emit("context_sources",{"sources":data["context_sources"]})
         def invoke(system, messages, tools, callback):
             nonlocal end
-            kwargs = {"thinking": thinking} if thinking is not None else {}
+            target = data["helper_model"] if system == SUMMARY_SYSTEM else model
+            kwargs = {"thinking": thinking} if thinking is not None and target == model else {}
+            scheduled = bool(data.get("schedule"))
+            if scheduled:
+                kwargs["request_timeout"] = max(1, end - time.monotonic())
             if provider == "ollama":
                 kwargs["num_ctx"] = limits.ollama_ctx
             if data.get("seed") is not None:
@@ -845,10 +862,12 @@ class Tasks(TurnControl):
                                       "final_only": request.final_only})
             try:
                 turn = (self.model_request or request_turn)(
-                    provider, model, system, messages, request.tools, callback,
-                    check_cancelled if flex else checkpoint, request.output,
+                    provider, target, system, messages, request.tools, callback,
+                    check_cancelled if flex and not scheduled else checkpoint, request.output,
                     **({"flex": True} if flex else {}), **kwargs,
                 )
+                if scheduled:
+                    checkpoint()
                 if data.get("fixture_eval"):
                     emit("eval_response", {"usage": turn.usage or {}, "truncated": turn.truncated,
                                            "calls": [call["name"] if call["name"] in SPECS else "unknown"
@@ -857,13 +876,13 @@ class Tasks(TurnControl):
                     data["final_only"] = True
                 outcome = "truncated" if turn.truncated else ("retry" if data.get("output_retries") else "ok")
                 workflows.trace(self,task,"compaction" if system == SUMMARY_SYSTEM else "model",
-                                provider,started,outcome,turn.usage,provider+"/"+model,flex=flex)
+                                provider,started,outcome,turn.usage,provider+"/"+target,flex=flex)
                 return turn
             except Exception:
                 workflows.trace(self,task,"model",provider,started,"interrupted")
                 raise
             finally:
-                if flex:
+                if flex and not scheduled:
                     end += time.monotonic() - started
 
         # Only actions that were already pending in a task saved before read tracking

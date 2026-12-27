@@ -111,12 +111,14 @@ def run_headless(data, *, prefixes=(), worktree_auto=False, max_total_tokens=Non
             "model": config["model"], "tier": "flex" if config["flex"] else "standard",
             "seed": seed, "answer": answer, "changed": summary["changed"], "rounds": summary["rounds"],
             "tokens": usage_totals(summary["usage"]), "latency_seconds": time.monotonic() - start,
-            "model_usage": model_usage(summary),
+            "model_usage": model_usage(summary), "cost_usd": summary["cost_usd"],
+            "cache_hit_ratio": summary["cache_hit_ratio"],
             "events": events, **({"review": summary["review"]} if "review" in summary else {})}
 
 
 def model_usage(summary):
     records = [{"role": "lead", "model": summary["model"], "usage": summary["lead_usage"]}]
+    records.extend(summary.get("model_usage", []))
     for child in summary.get("explorers", []):
         records.append({"role": "explorer", "model": child["model"], "usage": child["usage"]})
     totals = {}

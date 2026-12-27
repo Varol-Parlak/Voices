@@ -108,25 +108,25 @@ Live Gemini benchmarks in `IMPLEMENTATION_PLAN.md` showed **96.3% of tokens are 
 Currently on Gemini Flex (`providers.py:239, 251-255`), Voices suppresses all streamed text until completion and discards `part.thought` on both Standard and Flex. Also, cheap auxiliary jobs (compaction summaries, explorers, file workers, patch critiques, and scheduled workflows) either burn expensive lead-model tokens or are hardcoded to local Ollama only.
 
 ### Implementation Tasks
-- [ ] **3.1 Live streaming on Flex & Gemini thought streaming (`providers.py`)**:
+- [x] **3.1 Live streaming on Flex & Gemini thought streaming (`providers.py`)**:
   - In `_read_gemini_stream()`:
     - Clear the `flex_wait` banner (`emit("flex_wait", {"message": ""})`) as soon as the **first** candidate text, thought, or tool call part arrives, and stream `emit("text", {"text": part.text})` live during Flex turns instead of buffering until stream end!
     - When `part.thought` is truthy and `part.text` is present, emit `emit("thought", {"text": part.text})` (do NOT mix thought text into `answer` or `message_text()`).
   - In `_gemini_turn()`:
     - When `supports_thinking is not False`, request thought summaries via `include_thoughts=True` on `types.ThinkingConfig` (if `types.ThinkingConfig.model_fields` includes `include_thoughts`). If Gemini returns HTTP 400 rejecting `thinking_config` / `include_thoughts`, retry once automatically without `include_thoughts` so custom/older Gemini model IDs never fail.
-- [ ] **3.2 Collapsible Thinking trace in Web/Desktop UI (`templates/scripts.js`, `templates/style.css`)**:
+- [x] **3.2 Collapsible Thinking trace in Web/Desktop UI (`templates/scripts.js`, `templates/style.css`)**:
   - Handle `"thought"` SSE/replay events in `templates/scripts.js` by rendering a compact, collapsed-by-default `<details class="thinking-trace">` above the turn's response/tool steps (updating its `<summary>` while active, e.g. `Thinking…` -> `Thought process`, and appending streamed thought chunks safely via `textContent`).
   - Persist coalesced thought text per turn in task events (bounded to e.g. 16 KB per turn) so reloading a conversation preserves collapsible reasoning without bloating SQLite.
-- [ ] **3.3 Tiered Gemini Helper Model routing (`app_settings.py`, `tasks.py`, `task_runtime.py`, `explorers.py`, `writing_workers.py`, `server.py`)**:
+- [x] **3.3 Tiered Gemini Helper Model routing (`app_settings.py`, `tasks.py`, `task_runtime.py`, `explorers.py`, `writing_workers.py`, `server.py`)**:
   - Add `VOICES_GEMINI_HELPER_MODEL` to `app_settings.py` ("Gemini helper model", optional model ID from `VOICES_GEMINI_MODELS`, e.g., a Flash or Flash-Lite model).
   - When `provider == "gemini"` and `VOICES_GEMINI_HELPER_MODEL` is set and present in `model_catalog()["gemini"]`:
     1. Use the helper model for context compaction (`SUMMARY_SYSTEM` calls in `tasks.py` / `task_runtime.py`), running on Standard tier if the helper model differs or inheriting `flex` safely, recording usage under `model_usage` accurately.
     2. Default `explorer_model` to the helper model when the user hasn't picked a specific explorer model.
     3. Use the helper model in `writing_workers.py` (unless overridden) and in `/api/tasks/<task>/critique`.
-- [ ] **3.4 Allow Gemini (including Flex) in Scheduled Workflows & Multimodal Fallbacks (`server.py`, `workflows.py`, `templates/scripts.js`)**:
+- [x] **3.4 Allow Gemini (including Flex) in Scheduled Workflows & Multimodal Fallbacks (`server.py`, `workflows.py`, `templates/scripts.js`)**:
   - Upgrade `schedules` (`workflows.py` + `server.py` + `showWorkflows` in `templates/scripts.js`) to support `provider` (`"ollama"` or `"gemini"`) and `flex` (`0`/`1`, defaulting to `1` when Gemini is chosen!), migrating existing `schedules` rows cleanly (`ALTER TABLE schedules ADD COLUMN provider TEXT DEFAULT 'ollama'`, `ADD COLUMN flex INTEGER DEFAULT 0`). Keep the strict `READ_TOOLS` (`list_files`, `read_file`, `grep`, `glob`), 16,000-token cap, and 300s runtime cap!
   - In `server.py` `/upload_image`, if `GEMINI_API_KEY` and a configured Gemini model are available and local Ollama `minicpm-v` fails (or when `provider=gemini` is passed), allow fallback to Gemini multimodal only when explicitly requested by the selected provider (never silently send images to Gemini when the user has Ollama selected!).
-- [ ] **3.5 Tests**:
+- [x] **3.5 Tests**:
   - Test live Flex text & thought event streaming, automatic retry if `include_thoughts` is unsupported, helper-model routing for compaction/workers/critique, and Gemini Flex scheduled read-only workflows (including SQLite migration of existing `schedules` table).
 
 **Commit after Phase 3 passes all gates:**

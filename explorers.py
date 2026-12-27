@@ -61,7 +61,7 @@ class Explorers:
 
     def run_batch(self, parent, actions, data, root, limits, checkpoint, emit, request):
         provider = data["provider"]
-        model = data.get("explorer_model") or data["model"]
+        model = data.get("explorer_model") or data.get("helper_model") or data["model"]
         tier = "flex" if provider == "gemini" and data.get("flex") else "standard"
         remaining = limits.total - charged(data.get("usage", {})) + data.get("run_token_start", 0)
         new = []

@@ -12,7 +12,7 @@ from context_budget import measure
 from explorers import account, MAX_BUDGET
 from pricing import add_cost
 from project_paths import ProjectPaths
-from providers import message_text, user_message
+from providers import helper_model, message_text, user_message
 from task_runtime import charged
 from task_tools import digest, read_bytes
 
@@ -62,6 +62,8 @@ def delegate(inputs, data, limits, checkpoint, request, persist):
     budget = min(MAX_BUDGET, remaining // len(inputs)) if limits.total else MAX_BUDGET
     if budget < 1000:
         raise ValueError("Insufficient remaining task budget for delegation.")
+    model = data.get("writer_model") or data.get("helper_model") or helper_model(data)
+    data["writer_model"] = model
     started = time.monotonic()
 
     def check():
@@ -90,7 +92,7 @@ def delegate(inputs, data, limits, checkpoint, request, persist):
             if provider == "ollama":
                 kwargs["num_ctx"] = limits.ollama_ctx
             turn = request(
-                provider, data["model"], SYSTEM, messages, [], lambda *_: None, check, output, **kwargs
+                provider, model, SYSTEM, messages, [], lambda *_: None, check, output, **kwargs
             )
             check()
             try:
@@ -124,7 +126,8 @@ def delegate(inputs, data, limits, checkpoint, request, persist):
             usage["reservation_charge"] -= budget
             account(usage, observed, budget)
             data["model_turns"] = usage["turns"]
-            add_cost(usage, provider, data["model"], observed, flex)
+            account(data.setdefault("writer_usage", {}), observed, budget)
+            add_cost(usage, provider, model, observed, flex)
             if "error" in proposal:
                 results.append(proposal)
                 continue

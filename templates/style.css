@@ -769,6 +769,21 @@ button:disabled {
 }
 
 /* Tool, Diff, Approval & Notice Cards */
+.thinking-trace {
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+.thinking-trace summary { cursor: pointer; }
+.thinking-trace div {
+  white-space: pre-wrap;
+  max-height: 18rem;
+  overflow: auto;
+  padding: 10px 14px;
+  border-left: 2px solid currentColor;
+}
+
 .step-card {
   min-width: 0;
   background: var(--card-bg);

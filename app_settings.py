@@ -16,6 +16,7 @@ GEMINI_KEY = "GEMINI_API_KEY"
 SETTINGS_SECTIONS = (
     ("Providers & Models", (
         ("VOICES_GEMINI_MODELS", "Gemini model IDs", "None by default. Enter comma-separated IDs."),
+        ("VOICES_GEMINI_HELPER_MODEL", "Gemini helper model", "Optional configured model ID for summaries, explorers, writers and review."),
         ("VOICES_PRICES", "Token prices", "JSON mapping provider/model to USD per million input, output and optional cached tokens."),
         ("VOICES_GEMINI_EXPLICIT_CACHE", "Gemini explicit caching", "Off or minimum prefix tokens. Standard only, 15 minutes, storage fees apply."),
         ("VOICES_GEMINI_THINKING", "Gemini thinking", "Model default. Low, medium, high, or an integer budget."),

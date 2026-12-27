@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 
 from context_budget import (SUMMARY_SYSTEM, clear_old, measure, selected_request,
@@ -75,7 +76,12 @@ def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
     if data["provider"] in ("openai","anthropic","compatible") and not observed:
         usage["reservation_charge"] = usage.get("reservation_charge",0) + size.tokens + limits.output
     observations = usage.setdefault("observations", {})
-    lead = data.setdefault("lead_usage", {})
+    model = data.get("model", "")
+    if not calibrate:
+        model = data.get("helper_model", model)
+        lead = data.setdefault("summary_usage", {})
+    else:
+        lead = data.setdefault("lead_usage", {})
     lead_observations = lead.setdefault("observations", {})
     lead["turns"] = lead.get("turns", 0) + 1
     for key in USAGE_KEYS:
@@ -90,7 +96,7 @@ def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
     data["model_turns"] = data.get("model_turns", 0) + 1
     usage["turns"] = data["model_turns"]
     flex = data.get("flex", False)
-    add_cost(usage, data["provider"], data.get("model", ""), observed, flex)
+    add_cost(usage, data["provider"], model, observed, flex)
     emit("usage", {"cost_usd": usage["cost_usd"], "cache_hit_ratio": usage["cache_hit_ratio"],
                    "flex": flex, "round": data["round"], "turn": data["model_turns"],
                    "total": {key: usage[key] for key in USAGE_KEYS}, "reported": usage["reported"],
@@ -142,8 +148,30 @@ def fit_context(data, limits, tools, invoke, emit, persist, elapsed):
 
 def model_output(data, limits, tools, invoke, emit, persist, elapsed):
     answer = []
+    thought = ""
+    last_flush = 0
+    remaining = 16384
+
+    def flush():
+        nonlocal thought, last_flush
+        if thought:
+            emit("thought", {"text": thought})
+            last_flush = time.monotonic()
+            thought = ""
 
     def model_event(kind, payload):
+        nonlocal thought, remaining
+        if kind == "thought":
+            chunk = payload["text"].encode()[:remaining]
+            remaining -= len(chunk)
+            thought += chunk.decode(errors="ignore")
+            if time.monotonic() - last_flush >= 0.25:
+                flush()
+            return
+        flush()
+        if kind == "stream_reset":
+            del answer[start:]
+            remaining = 16384
         if kind == "text":
             answer.append(payload["text"])
         emit(kind, payload)
@@ -153,7 +181,10 @@ def model_output(data, limits, tools, invoke, emit, persist, elapsed):
     while True:
         messages, size = fit_context(data, limits, tools, invoke, emit, persist, elapsed)
         start = len(answer)
-        turn = invoke(task_system(data), messages, tools, model_event)
+        try:
+            turn = invoke(task_system(data), messages, tools, model_event)
+        finally:
+            flush()
         record_usage(data, turn, size, limits, emit, elapsed())
         # Complete calls remain usable if surrounding prose was cut off.
         current_text = "".join(answer[start:]) or message_text(data["provider"], turn.message)

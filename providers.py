@@ -60,6 +60,14 @@ def model_catalog():
     return {"ollama": local, "gemini": gemini if os.getenv("GEMINI_API_KEY") else [], **routes()}
 
 
+def helper_model(data):
+    if data["provider"] == "gemini":
+        choice = os.getenv("VOICES_GEMINI_HELPER_MODEL", "").strip()
+        if choice and choice in model_catalog()["gemini"]:
+            return choice
+    return data["model"]
+
+
 def request_turn(provider, model, system, messages, tools, emit, checkpoint, max_output, *, flex=False,
                  num_ctx=16384, thinking=None, seed=None, request_timeout=None, cache_state=None):
     if provider == "gemini":
@@ -173,12 +181,16 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *
         if "service_tier" not in types.GenerateContentConfig.model_fields:
             raise ValueError("Gemini Flex requires google-genai 1.70 or newer. Update the requirements and restart Voices.")
         flex_options = {"service_tier": "flex", "http_options": {"timeout": timeout}}
-    if thinking is not None:
-        _, _, supports_thinking = model_limits("gemini", model)
-        if supports_thinking is not False:
+    _, _, supports_thinking = model_limits("gemini", model)
+    thinking_options = {}
+    if supports_thinking is not False:
+        if thinking is not None:
             field = "thinking_level" if isinstance(thinking, str) else "thinking_budget"
-            value = thinking.upper() if isinstance(thinking, str) else thinking
-            flex_options["thinking_config"] = types.ThinkingConfig(**{field: value})
+            thinking_options[field] = thinking.upper() if isinstance(thinking, str) else thinking
+        if "include_thoughts" in types.ThinkingConfig.model_fields:
+            thinking_options["include_thoughts"] = True
+        if thinking_options:
+            flex_options["thinking_config"] = types.ThinkingConfig(**thinking_options)
     config = types.GenerateContentConfig(
         system_instruction=system, max_output_tokens=max_output,
         tools=[types.Tool(function_declarations=declarations)] if declarations else None,
@@ -187,34 +199,42 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *
         **flex_options,
     )
     contents = [types.Content.model_validate(item) for item in messages]
+    deadline = time.monotonic() + request_timeout if request_timeout else None
     attempts = 1 + (FLEX_MAX_RETRIES if flex else 0)
     try:
         with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout)) as client:
             cached = None if flex else cached_prefix(client, model, config, cache_state)
-            if cached:
-                cached_config = config.model_copy(update={
-                    "system_instruction": None, "tools": None, "cached_content": cached})
-                try:
-                    return _read_gemini_stream(client, model, contents, cached_config, emit, checkpoint, False)
-                except errors.APIError as exc:
-                    if exc.code not in (400, 403, 404, 410):
-                        raise
-                    cache_state.pop("name", None)
-            for attempt in range(1, attempts + 1):
+            attempt = 1
+            while True:
                 checkpoint()
+                current = config
+                if deadline and flex:
+                    remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                    current = config.model_copy(update={"http_options": types.HttpOptions(timeout=remaining_ms)})
+                if cached:
+                    current = config.model_copy(update={
+                        "system_instruction": None, "tools": None, "cached_content": cached})
                 if flex:
                     emit("flex_wait", {"message": f"Waiting in Gemini Flex queue (attempt {attempt}/{attempts})…"})
                 try:
-                    turn = _read_gemini_stream(client, model, contents, config, emit, checkpoint, flex)
+                    return _read_gemini_stream(client, model, contents, current, emit, checkpoint, flex)
                 except errors.APIError as exc:
+                    if exc.code == 400 and thinking_options.pop("include_thoughts", False):
+                        options = types.ThinkingConfig(**thinking_options) if thinking_options else None
+                        config = config.model_copy(update={"thinking_config": options})
+                        continue
+                    if cached and exc.code in (400, 403, 404, 410):
+                        cache_state.pop("name", None)
+                        cached = None
+                        continue
                     if not flex or exc.code not in FLEX_RETRY_CODES or attempt == attempts:
                         raise
                     delay = min(60, 5 * 2 ** (attempt - 1) + random.uniform(0, 5))
+                    emit("stream_reset", {})
                     emit("flex_wait", {"message": f"Gemini Flex returned HTTP {exc.code}. "
                                        f"Retrying in {delay:.0f}s (attempt {attempt + 1}/{attempts})…"})
                     _wait_for_flex_retry(delay, checkpoint)
-                    continue
-                return turn
+                    attempt += 1
     except errors.APIError as exc:
         if flex and exc.code in FLEX_RETRY_CODES:
             raise ValueError(f"Gemini Flex is unavailable after {attempts} attempts (HTTP {exc.code}). "
@@ -246,6 +266,7 @@ def _read_gemini_stream(client, model, contents, config, emit, checkpoint, flex)
     # Keep native parts, including thought signatures, for subsequent tool rounds.
     parts = []
     calls = []
+    waiting = flex
     finished = truncated = partial_call = False
     usage = None
     stream = client.models.generate_content_stream(model=model, contents=contents, config=config)
@@ -268,14 +289,17 @@ def _read_gemini_stream(client, model, contents, config, emit, checkpoint, flex)
             finished = finished or candidate.finish_reason == "STOP"
             for part in candidate.content.parts or [] if candidate.content else []:
                 function = part.function_call
+                if waiting and (part.text or function):
+                    emit("flex_wait", {"message": ""})
+                    waiting = False
                 if function and (not function.name or getattr(function, "will_continue", False)
                                  or getattr(function, "partial_args", None)
                                  or truncated and function.args is None):
                     partial_call = True
                     continue
                 parts.append(part)
-                if not flex and part.text and not part.thought:
-                    emit("text", {"text": part.text})
+                if part.text:
+                    emit("thought" if part.thought else "text", {"text": part.text})
                 if function:
                     call = function.model_dump(mode="json", exclude_none=True)
                     call.setdefault("args", {})
@@ -286,11 +310,6 @@ def _read_gemini_stream(client, model, contents, config, emit, checkpoint, flex)
     if flex and not (finished or truncated or partial_call):
         raise ValueError("Gemini Flex ended before returning a complete response.")
     message = types.Content(role="model", parts=parts).model_dump(mode="json", exclude_none=True)
-    if flex:
-        emit("flex_wait", {"message": ""})
-        text = "".join(part.text for part in parts if part.text and not part.thought)
-        if text:
-            emit("text", {"text": text})
     return ModelTurn(message, calls, usage, truncated or partial_call, partial_call)
 
 

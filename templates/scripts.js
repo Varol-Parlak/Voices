@@ -45,6 +45,7 @@ let taskId = null;
 let viewedTask = null;
 let source = null;
 let answerWrap = null;
+let thinkingTrace = null;
 let answerRaw = "";
 let renderPending = false;
 let scrollPending = false;
@@ -1235,7 +1236,20 @@ function applyTaskEvent(kind, data, id) {
     case "explorer":
       renderExplorer(data);
       break;
+    case "thought":
+      if (!thinkingTrace) {
+        thinkingTrace = element("details", "thinking-trace");
+        thinkingTrace.append(element("summary", "", "Thinking…"), element("div", ""));
+        chat.insertBefore(thinkingTrace, answerWrap);
+      }
+      thinkingTrace.lastElementChild.textContent += data.text;
+      break;
+    case "stream_reset":
+      answerWrap?.remove();
+      thinkingTrace?.remove();
+      // Fall through to start a clean attempt.
     case "turn":
+      thinkingTrace = null;
       flushAnswerRender();
       answerWrap = null;
       answerRaw = "";
@@ -1249,6 +1263,7 @@ function applyTaskEvent(kind, data, id) {
       scheduleAnswerRender();
       break;
     case "status":
+      if (thinkingTrace && terminal.has(data.status)) thinkingTrace.firstElementChild.textContent = "Thought process";
       flushAnswerRender();
       updateStatus(data.status);
       if (data.status !== "waiting") {
@@ -1309,6 +1324,7 @@ function applyTaskEvent(kind, data, id) {
       renderPlan(data.plan);
       break;
     case "usage":
+      if (thinkingTrace) thinkingTrace.firstElementChild.textContent = "Thought process";
       renderUsage(data);
       break;
     case "tool_started":
@@ -1377,7 +1393,7 @@ async function openTask(id, submitted = null, activityOnly = false) {
 
   byId("chatTitle").textContent = task.prompt.split("\n")[0].slice(0, 80) || "Conversation";
   chat.replaceChildren();
-  answerWrap = approval = commandOutput = planWidget = null;
+  thinkingTrace = answerWrap = approval = commandOutput = planWidget = null;
   explorerCards.clear();
   byId("taskUsage").hidden = true;
   answerRaw = "";
@@ -1940,7 +1956,7 @@ const explorerDialog = byId("explorerDialog");
 function openExplorerSettings() {
   const modelSelect = byId("explorerModel");
   const choices = options?.models?.[state.provider] || [];
-  modelSelect.replaceChildren(new Option("Use the lead model", ""));
+  modelSelect.replaceChildren(new Option("Use configured helper or lead model", ""));
   for (const model of choices) modelSelect.add(new Option(model, model));
   modelSelect.value = state.explorerProvider === state.provider && choices.includes(state.explorerModel)
     ? state.explorerModel : "";
@@ -2527,7 +2543,7 @@ async function showWorkflows(panel) {
   const jobs = await api("/api/schedules");
   panel.replaceChildren(element("h2","","Scheduled workflows"));
   const title = state.project ? projectName(state.project) : "Select a project";
-  panel.append(element("p","",title + " · Local Ollama only · Read and search files · 16,000 tokens per run"));
+  panel.append(element("p","",title + " · Read and search files · 16,000 tokens per run"));
   panel.append(element("p","","Runs while Voices is open. Missed intervals resume once on launch. Each run opens a separate chat."));
   const form = document.createElement("form");
   const prompt = document.createElement("textarea");
@@ -2537,8 +2553,24 @@ async function showWorkflows(panel) {
   prompt.rows = 3;
   prompt.setAttribute("aria-label","Workflow instructions");
   const model = document.createElement("select");
-  model.setAttribute("aria-label","Local model");
-  for (const id of options?.models?.ollama || []) model.add(new Option(id,id,false,id===state.model));
+  model.setAttribute("aria-label", "Scheduled model");
+  const provider = document.createElement("select");
+  provider.setAttribute("aria-label", "Scheduled provider");
+  provider.add(new Option("Ollama", "ollama"));
+  provider.add(new Option("Gemini · sends project data to Google", "gemini"));
+  const tier = element("label", "", "Flex (50% off)");
+  const flex = document.createElement("input");
+  flex.type = "checkbox";
+  tier.prepend(flex);
+  function selectProvider() {
+    const cloud = provider.value === "gemini";
+    tier.hidden = !cloud;
+    flex.checked = cloud;
+    model.replaceChildren();
+    for (const id of options?.models?.[provider.value] || []) model.add(new Option(id,id,false,id===state.model));
+    save.disabled = !state.project || !model.value;
+  }
+  provider.onchange = selectProvider;
   function numberField(label,initial,max,min) {
     const input = document.createElement("input");
     input.type = "number";
@@ -2550,9 +2582,9 @@ async function showWorkflows(panel) {
   const runs = numberField("Stop after (runs)",3,100,1);
   const save = element("button","btn-approve","Schedule read-only runs");
   save.type = "submit";
-  save.disabled = !state.project || !model.value;
+  selectProvider();
   form.className = "schedule-form";
-  form.append(prompt,model);
+  form.append(prompt,provider,model,tier);
   for (const input of [minutes,runs]) {
     const label = element("label","",input.getAttribute("aria-label"));
     label.append(input);
@@ -2565,7 +2597,7 @@ async function showWorkflows(panel) {
     run(async () => {
       try {
         await api("/api/schedules",{project:state.project,prompt:prompt.value,model:model.value,
-          minutes:minutes.valueAsNumber,runs:runs.valueAsNumber});
+          provider:provider.value,flex:flex.checked,minutes:minutes.valueAsNumber,runs:runs.valueAsNumber});
         await showWorkflows(panel);
       } finally {save.disabled = false;}
     });
@@ -2573,9 +2605,12 @@ async function showWorkflows(panel) {
   panel.append(form);
   for (const job of jobs) {
     const next = job.state==="active" ? " · Next " + new Date(job.due*1000).toLocaleString() : "";
-    panel.append(element("h3","",projectName(job.project)+" · "+job.state+" · "+job.model),
+    panel.append(element("h3","",projectName(job.project)+" · "+job.state+" · "+job.provider+" / "+job.model+(job.flex ? " · Flex" : "")),
       element("p","",job.prompt),element("p","",job.remaining+" runs left"+next));
     panel.append(actionButton("Reuse","Load in this project",()=>{
+      provider.value = job.provider;
+      selectProvider();
+      flex.checked = Boolean(job.flex);
       prompt.value=job.prompt;minutes.value=job.minutes;runs.value=Math.max(1,job.remaining);
       if ([...model.options].some(item=>item.value===job.model)) model.value=job.model;
       prompt.focus();

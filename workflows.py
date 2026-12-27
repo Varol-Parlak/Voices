@@ -23,6 +23,14 @@ INSERT OR IGNORE INTO trace_settings VALUES(1,14);
 READ_TOOLS = frozenset({"list_files", "read_file", "grep", "glob"})
 
 
+def migrate(db):
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(schedules)")}
+    if "provider" not in columns:
+        db.execute("ALTER TABLE schedules ADD COLUMN provider TEXT DEFAULT 'ollama'")
+    if "flex" not in columns:
+        db.execute("ALTER TABLE schedules ADD COLUMN flex INTEGER DEFAULT 0")
+
+
 class Scheduler:
     def __init__(self, tasks, submit):
         self.tasks, self.submit = tasks, submit
@@ -44,7 +52,13 @@ class Scheduler:
         threading.Thread(target=worker, daemon=True, name="voices-schedules").start()
         return self.stopped.set
 
-    def add(self, project, model, prompt, minutes, runs):
+    def add(self, project, model, prompt, minutes, runs, provider="ollama", flex=None):
+        if provider not in ("ollama", "gemini"):
+            raise ValueError("Choose Ollama or Gemini.")
+        if flex is None:
+            flex = provider == "gemini"
+        if type(flex) not in (bool, int) or flex not in (0, 1) or (flex and provider != "gemini"):
+            raise ValueError("Flex is only available for Gemini.")
         if type(minutes) != int or not 5 <= minutes <= 43200 or type(runs) != int or not 1 <= runs <= 100:
             raise ValueError("Use 5 to 43200 minutes and 1 to 100 runs.")
         if not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 4000:
@@ -52,8 +66,9 @@ class Scheduler:
         key = str(uuid.uuid4())
         with self.tasks.transaction() as db:
             db.execute(
-                "INSERT INTO schedules VALUES(?,?,?,?,?,?,?,NULL,NULL,'active')",
-                (key, project, model, prompt, minutes, runs, time.time() + minutes * 60),
+                """INSERT INTO schedules(id,project,model,prompt,minutes,remaining,due,state,provider,flex)
+                   VALUES(?,?,?,?,?,?,?,'active',?,?)""",
+                (key, project, model, prompt, minutes, runs, time.time() + minutes * 60, provider, int(flex)),
             )
         return key
 
