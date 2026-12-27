@@ -1,6 +1,7 @@
 import ast
 import json
 import os
+import socket
 import tempfile
 import threading
 from pathlib import Path
@@ -24,11 +25,21 @@ _project_col = None
 _project_col_lock = threading.Lock()
 
 
+def ollama_online():
+    try:
+        with socket.create_connection(("127.0.0.1", 11434), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
+
 def _get_project_col():
     global _project_col
     # The watcher and the first context-enabled task can start together.
     with _project_col_lock:
         if _project_col is None:
+            if not ollama_online():
+                raise ConnectionError("Local embeddings are offline.")
             import chromadb
 
             client = chromadb.PersistentClient(path=str(CHROMA_DIR))
@@ -52,7 +63,10 @@ def _line_chunks(lines, start, end, width):
 
 
 def chunk_python_file(filepath: Path):
-    source = filepath.read_text(encoding="utf-8", errors="ignore")
+    return python_chunks(filepath.read_text(encoding="utf-8", errors="ignore"))
+
+
+def python_chunks(source):
     lines = source.splitlines()
     try:
         tree = ast.parse(source)
@@ -226,6 +240,7 @@ def _watcher_loop(stop_requested):
     observer.start()
     previous = None
     retry = True
+    backoff = 30
     try:
         while not stop_requested.is_set():
             try:
@@ -237,6 +252,11 @@ def _watcher_loop(stop_requested):
                     previous = folders
                     retry = True
                 if changed.is_set() or retry:
+                    if folders and not ollama_online():
+                        stop_requested.wait(backoff)
+                        backoff = min(300, backoff * 2)
+                        continue
+                    backoff = 30
                     changed.clear()
                     retry = not sync_all_goals(folders, stop_requested=stop_requested)
             except Exception as exc:
@@ -315,8 +335,7 @@ def get_relevant_chunks(folders: list, query: str, *, top_k: int = TOP_K_CHUNKS,
             n_results=n_candidates,
             where={"folder": {"$in": folder_strings}}
         )
-    except Exception as e:
-        print(f"  [!] Hybrid search query error: {e}")
+    except Exception:
         return ""
         
     if not results.get("documents") or not results["documents"][0]:

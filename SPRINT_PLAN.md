@@ -140,7 +140,7 @@ Currently on Gemini Flex (`providers.py:239, 251-255`), Voices suppresses all st
 Right now project indexing (`context.py` + `memory.py`) requires local Ollama (`nomic-embed-text`) and is completely disabled inside Git edit worktrees (`tasks.py:795-800`), where Voices falls back to `code_intelligence.excerpts()` — a naive single-line word-overlap scan. Meanwhile `navigate_code` (`code_intelligence.py:78-115`) copies 150 files to `%TEMP%` and cold-starts a new `pylsp` process on every call.
 
 ### Implementation Tasks
-- [ ] **4.1 Fast pure-Python AST + BM25 code retrieval & repo map (`code_intelligence.py`, `context.py`, `tasks.py`)**:
+- [x] **4.1 Fast pure-Python AST + BM25 code retrieval & repo map (`code_intelligence.py`, `context.py`, `tasks.py`)**:
   - Upgrade `code_intelligence.excerpts(root, query, checkpoint)` into a genuine **AST-aware BM25 + symbol-boosted retriever**:
     - Chunk visible source files (`ProjectPaths(root, checkpoint)`, respecting `SECRET` filtering and `owned_worktree` isolation) into semantic blocks: Python AST functions/classes (`chunk_python_file` logic) and structural blocks for `.js`, `.ts`, `.tsx`, `.html`, `.css`, `.md`, `.rs`, `.go`, `.json`, `.toml`.
     - Score chunks with BM25 term weighting + exact identifier / symbol-definition / filename boosts (`camelCase` and `snake_case` aware tokenization).
@@ -149,12 +149,12 @@ Right now project indexing (`context.py` + `memory.py`) requires local Ollama (`
     - Use this upgraded AST+BM25 retriever for **all** Git worktree tasks (`execution is not None`).
     - For non-worktree tasks (`execution is None`), if Chroma/Ollama fails or Ollama is offline, silently fall back to `code_intelligence.excerpts(root, data["prompt"], checkpoint)` without emitting scary failure notices, recording `{"source": "local AST/BM25 index", ...}` in `context_sources`!
   - In `context.py`, avoid spinning up background Ollama Retry spam every 15s when Ollama is not running: back off cleanly when `127.0.0.1:11434` is unreachable.
-- [ ] **4.2 Warm, bounded `pylsp` session pool & richer symbol fallback (`code_intelligence.py`)**:
+- [x] **4.2 Warm, bounded `pylsp` session pool & richer symbol fallback (`code_intelligence.py`)**:
   - Replace per-call temp-copy + `pylsp` cold spawn with a lightweight thread-safe `LspPool` (max 2 cached workspace sessions, auto-closing after 90s idle and via `atexit`):
     - Run `pylsp` against a managed snapshot directory per active workspace root (updating only changed files by mtime/hash instead of rewriting all 150 files every call, and sending `textDocument/didOpen` or `didChange`), keeping strict `scrub_environment()` and `SECRET` checks so protected files never enter the snapshot!
     - Keep a 10s per-request timeout that kills and evicts a wedged server cleanly.
   - Upgrade the non-Python text fallback in `navigate()` for `.js`, `.ts`, `.tsx`, `.go`, `.rs` so `definition` prioritizes declaration patterns (`function X`, `class X`, `const/let/var X =`, `interface/type X`, `fn X`, `struct/enum X`, `func .* X`) ahead of call sites.
-- [ ] **4.3 Tests**:
+- [x] **4.3 Tests**:
   - Test AST+BM25 retrieval accuracy on multi-file Python/JS fixtures (verifying exact function blocks beat noisy prose mentions, `SECRET` files are excluded, and worktree edits are reflected while origin stays untouched), silent fallback when Ollama is offline, and warm `LspPool` reuse + eviction.
 
 **Commit after Phase 4 passes all gates:**

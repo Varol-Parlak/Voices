@@ -812,23 +812,23 @@ class Tasks(TurnControl):
             data["context_sources"] = sources
             if data.get("project_note"):
                 sources.append({"source":"project note","tokens":round(len(data["project_note"])/3.5)})
-        if initial and root and execution and data.get("use_context"):
-            from code_intelligence import excerpts as workspace_excerpts
-            data["workspace_context"] = workspace_excerpts(root,data["prompt"],checkpoint)
-            if data["workspace_context"]:
-                data.setdefault("context_sources",[]).append({"source":"current checkout",
-                              "tokens":round(len(data["workspace_context"])/3.5)})
-        if initial and root and execution is None and data.get("use_context"):
-            from context import get_relevant_chunks
-            data.pop("workspace_context", None)
-            try:
-                excerpts = get_relevant_chunks([str(root)], data["prompt"], verify_current=True)
-                if excerpts:
-                    data["workspace_context"] = excerpts
-                    data.setdefault("context_sources",[]).append({"source":"verified project index",
-                                                                   "tokens":round(len(excerpts)/3.5)})
-            except Exception:
-                emit("notice", {"message": "Project retrieval is unavailable. File tools can still inspect the project."})
+        if initial and root and data.get("use_context"):
+            excerpts = ""
+            source = "verified project index"
+            if execution is None:
+                from context import get_relevant_chunks
+                try:
+                    excerpts = get_relevant_chunks([str(root)], data["prompt"], verify_current=True)
+                except Exception:
+                    # The optional index may be missing, corrupt or offline.
+                    pass
+            if not excerpts:
+                from code_intelligence import excerpts as workspace_excerpts
+                source = "local AST/BM25 index"
+                excerpts = workspace_excerpts(root, data["prompt"], checkpoint)
+            if excerpts:
+                data["workspace_context"] = excerpts
+                data.setdefault("context_sources", []).append({"source": source, "tokens": round(len(excerpts) / 3.5)})
         if initial:
             selected_request(data, limits, available)
             data.pop("history", None)
