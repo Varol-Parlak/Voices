@@ -1,5 +1,6 @@
 """Model transport for Voices. Tool execution belongs to the task runner."""
 
+import hashlib
 import os
 import json
 import random
@@ -60,10 +61,10 @@ def model_catalog():
 
 
 def request_turn(provider, model, system, messages, tools, emit, checkpoint, max_output, *, flex=False,
-                 num_ctx=16384, thinking=None, seed=None, request_timeout=None):
+                 num_ctx=16384, thinking=None, seed=None, request_timeout=None, cache_state=None):
     if provider == "gemini":
         return _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, flex=flex,
-                            thinking=thinking, seed=seed, request_timeout=request_timeout)
+                            thinking=thinking, seed=seed, request_timeout=request_timeout, cache_state=cache_state)
     if provider == "ollama":
         return _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output,
                             num_ctx=num_ctx, seed=seed, request_timeout=request_timeout)
@@ -126,8 +127,35 @@ def _ollama_turn(model, system, messages, tools, emit, checkpoint, max_output, *
                      truncated or partial_call, partial_call)
 
 
+def cached_prefix(client, model, config, state):
+    threshold = os.getenv("VOICES_GEMINI_EXPLICIT_CACHE", "")
+    if state is None or not threshold.isdecimal() or len(threshold) > 10 or not int(threshold):
+        return None
+    from google.genai import types
+    from google.genai.errors import APIError
+    import httpx
+
+    prefix = config.model_dump_json(include={"system_instruction", "tools"}, exclude_none=True)
+    if len(prefix) < int(threshold) * 3.5:
+        return None
+    signature = hashlib.sha256((model + prefix).encode()).hexdigest()
+    if state.get("signature") == signature and state.get("expires", 0) > time.time():
+        return state.get("name")
+    state.clear()
+    state.update(signature=signature, expires=time.time() + 900)
+    try:
+        entry = client.caches.create(model=model, config=types.CreateCachedContentConfig(
+            system_instruction=config.system_instruction, tools=config.tools, ttl="900s"))
+        if entry.name:
+            state["name"] = entry.name
+    except (APIError, httpx.HTTPError, OSError, AttributeError, TypeError, ValueError):
+        # Some models and API projects support only implicit caching.
+        pass
+    return state.get("name")
+
+
 def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *, flex, thinking=None, seed=None,
-                 request_timeout=None):
+                 request_timeout=None, cache_state=None):
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise ValueError("Set GEMINI_API_KEY on the server to use Gemini.")
@@ -162,6 +190,16 @@ def _gemini_turn(model, system, messages, tools, emit, checkpoint, max_output, *
     attempts = 1 + (FLEX_MAX_RETRIES if flex else 0)
     try:
         with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout)) as client:
+            cached = None if flex else cached_prefix(client, model, config, cache_state)
+            if cached:
+                cached_config = config.model_copy(update={
+                    "system_instruction": None, "tools": None, "cached_content": cached})
+                try:
+                    return _read_gemini_stream(client, model, contents, cached_config, emit, checkpoint, False)
+                except errors.APIError as exc:
+                    if exc.code not in (400, 403, 404, 410):
+                        raise
+                    cache_state.pop("name", None)
             for attempt in range(1, attempts + 1):
                 checkpoint()
                 if flex:

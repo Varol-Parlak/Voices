@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 from context_budget import measure
+from pricing import add_cost
 from providers import message_text, model_limits, tool_messages, user_message
 from task_runtime import USAGE_KEYS, charged
 from task_tools import EXPLORER_TOOLS, execute, schemas
@@ -199,5 +200,6 @@ def settle(data, children):
         aggregate["reported"] = aggregate.get("reported", False) or any(usage.get("observations", {}).values())
         data["model_turns"] = data.get("model_turns", 0) + usage.get("turns", 0)
         aggregate["turns"] = data["model_turns"]
+        add_cost(aggregate, data["provider"], child["model"], usage, child["tier"] == "flex")
         changed = True
     return changed

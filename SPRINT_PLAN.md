@@ -67,19 +67,19 @@ Right now `command_policy.py` only auto-approves `cd`/`pwd`, and refuses local `
 Live Gemini benchmarks in `IMPLEMENTATION_PLAN.md` showed **96.3% of tokens are input tokens** and **0 cache hits on reruns**. The root cause is in `context_budget.py` and `tasks.py`: Voices mutates `system_instruction` and index-0 `messages` mid-task, invalidating Gemini's prefix cache on every edit, steering event, and context trim. In addition, `writing_workers.py` and `/critique` drop the `flex` flag (billing 2x Standard price), and `workflows.py` miscalculates Gemini USD costs.
 
 ### Implementation Tasks
-- [ ] **2.1 Make `system_instruction` & message-0 prefix immutable within a task run (`context_budget.py`, `tasks.py`, `task_runtime.py`)**:
+- [x] **2.1 Make `system_instruction` & message-0 prefix immutable within a task run (`context_budget.py`, `tasks.py`, `task_runtime.py`)**:
   - Stop mutating `system_instruction` mid-task in `task_system(data)`:
     - Keep `data["system"]` + static mode/headless/exploration instructions fixed for the entire run.
     - Move `memory`, `project_note`, and initial `workspace_context` out of the mutable `task_system()` tail and freeze them once at task start into a single structured prefix block attached cleanly before/with the initial user turn (or freeze `initial_system_context` once on round 0 and **stop popping `workspace_context` in `tasks.py:1037-1038`**; instead tell the model in the frozen header that initial checkout hints are a round-0 snapshot superseded by subsequent reads/edits).
     - Stop appending `data["corrections"]` into `system_instruction` (`context_budget.py:72-73`); `steering` messages are already appended chronologically as user messages in `tasks.py:1122-1125` (preserve `data["corrections"]` only inside `summary_request()` / `summarized_messages()` during compaction so steering constraints survive 80% compaction!).
   - Freeze `selected_history` once when round 0 starts (`data["selected_history"]`) instead of re-slicing `history` dynamically on every round in `selected_request()`. Only drop `selected_history` when an actual compaction step occurs.
   - Add hysteresis to `clear_old()` in `task_runtime.py:99-104`: trigger tool-result clearing at `size.exceeds(0.72)` and clear down to `keep_last=3` in one discrete step (instead of triggering at `0.60` with `keep_last=6` and mutating one older message on every subsequent turn).
-- [ ] **2.2 Cross-provider conversation history (`tasks.py`)**:
+- [x] **2.2 Cross-provider conversation history (`tasks.py`)**:
   - In `Tasks._history()` (`tasks.py:329-348`), remove `AND json_extract(data, '$.provider') = ?` so switching models or providers mid-conversation (e.g., Gemini Pro -> Gemini Flash -> Ollama) preserves prior turn prompts, answers, and worktree handoffs via `user_message(provider, ...)`.
-- [ ] **2.3 Fix silent Flex 2x billing bug in sub-calls (`writing_workers.py`, `server.py`)**:
+- [x] **2.3 Fix silent Flex 2x billing bug in sub-calls (`writing_workers.py`, `server.py`)**:
   - In `writing_workers.py:88-90`, pass `flex=True` (and extended Flex timeout) when `provider == "gemini" and data.get("flex")`.
   - In `server.py` `/api/tasks/<task>/critique`, pass `flex=bool(row.get("flex"))` when `provider == "gemini"`.
-- [ ] **2.4 Accurate Gemini/Flex/Cached/Thinking USD pricing & live UI HUD (`pricing.py`, `workflows.py`, `app_settings.py`, `tasks.py`, `templates/scripts.js`)**:
+- [x] **2.4 Accurate Gemini/Flex/Cached/Thinking USD pricing & live UI HUD (`pricing.py`, `workflows.py`, `app_settings.py`, `tasks.py`, `templates/scripts.js`)**:
   - Create a small `pricing.py` module used by both `workflows.trace()` and task `usage` events:
     - Support `VOICES_PRICES` JSON mapping `"provider/model"` to `[input_per_1m, output_per_1m]` or `[input_per_1m, output_per_1m, cached_input_per_1m]`.
     - Provide sensible built-in fallback USD rates per 1M tokens for common Gemini model families (`flash-lite`, `flash`, `pro`) when `VOICES_PRICES` does not override them, and `0.0` for `ollama/*`.
@@ -91,10 +91,10 @@ Live Gemini benchmarks in `IMPLEMENTATION_PLAN.md` showed **96.3% of tokens are 
       - `cost_usd = ((uncached_input * rates[0]) + (cached * cached_rate) + (billed_output * rates[1])) / 1_000_000 * tier_multiplier`
   - Add `VOICES_PRICES` to `SETTINGS_SECTIONS` in `app_settings.py` (validated as valid JSON object mapping string keys to 2- or 3-number arrays).
   - Include cumulative `cost_usd` and `cache_hit_ratio` (`cached / input` when `input > 0`) in `usage` events and task summaries, and display them concisely in `#usageTotals` in `templates/scripts.js` (e.g., `Cache 68% · ~$0.0042 · Flex`).
-- [ ] **2.5 Optional Gemini explicit context caching (`providers.py`, `app_settings.py`)**:
+- [x] **2.5 Optional Gemini explicit context caching (`providers.py`, `app_settings.py`)**:
   - Add `VOICES_GEMINI_EXPLICIT_CACHE` (`off` by default, or integer minimum token estimate such as `32768`) in `app_settings.py`.
   - When enabled on Standard tier and the frozen `system_instruction` + `tools` payload exceeds the threshold, attempt `client.caches.create` (reusing the cache handle across rounds of the same task with a short 15-minute TTL) and fall back transparently to normal `system_instruction` + `tools` if the model, tier (e.g., Flex), or API project rejects explicit caching.
-- [ ] **2.6 Tests**:
+- [x] **2.6 Tests**:
   - Add tests proving: `system_instruction` and prefix messages remain byte-identical across multi-round edit + command + steering turns; steering constraints survive 80% compaction; `_history` works across provider switches; `pricing.py` accurately accounts for `cached`, `thoughts`, and `flex=True`; `writing_workers` and `/critique` forward `flex=True`.
 
 **Commit after Phase 2 passes all gates:**

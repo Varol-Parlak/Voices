@@ -1099,7 +1099,10 @@ function renderUsage(data) {
   const { input, output, cached } = data.reported === false ? {} : data.total;
   const { used, window: capacity } = data.context;
   const elapsed = Number.isFinite(data.elapsed) ? ` · ${Math.round(data.elapsed)}s` : "";
-  byId("usageTotals").textContent = `Tokens ${quantity(input)} in · ${quantity(output)} out · ${quantity(cached)} cached · ${quantity(data.round)} rounds${elapsed}`;
+  const cache = Number.isFinite(data.cache_hit_ratio)
+    ? `Cache ${Math.round(data.cache_hit_ratio * 100)}%` : `${quantity(cached)} cached`;
+  const cost = Number.isFinite(data.cost_usd) ? ` · ~$${data.cost_usd.toFixed(4)}` : "";
+  byId("usageTotals").textContent = `Tokens ${quantity(input)} in · ${quantity(output)} out · ${cache}${cost}${data.flex ? " · Flex" : ""} · ${quantity(data.round)} rounds${elapsed}`;
   byId("contextQuantity").textContent = `${quantity(used)} / ${quantity(capacity)}`;
   const meter = byId("contextMeter");
   meter.hidden = !(Number.isFinite(capacity) && capacity > 0 && Number.isFinite(used));

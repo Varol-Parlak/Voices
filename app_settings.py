@@ -10,11 +10,14 @@ from pathlib import Path
 from threading import RLock
 
 from dotenv import dotenv_values, set_key
+from pricing import parse_prices
 
 GEMINI_KEY = "GEMINI_API_KEY"
 SETTINGS_SECTIONS = (
     ("Providers & Models", (
         ("VOICES_GEMINI_MODELS", "Gemini model IDs", "None by default. Enter comma-separated IDs."),
+        ("VOICES_PRICES", "Token prices", "JSON mapping provider/model to USD per million input, output and optional cached tokens."),
+        ("VOICES_GEMINI_EXPLICIT_CACHE", "Gemini explicit caching", "Off or minimum prefix tokens. Standard only, 15 minutes, storage fees apply."),
         ("VOICES_GEMINI_THINKING", "Gemini thinking", "Model default. Low, medium, high, or an integer budget."),
     )),
     ("Task Limits & Context", (
@@ -63,6 +66,12 @@ def validate_settings(data):
             if not re.fullmatch(r"[0-9]+", value) or int(value) < minimum:
                 message = "a nonnegative integer" if minimum == 0 else "a positive integer"
                 raise ValueError(f"{label} must be {message} or blank.")
+        if value and name == "VOICES_PRICES":
+            parse_prices(value)
+        if value and name == "VOICES_GEMINI_EXPLICIT_CACHE":
+            value = value.lower()
+            if value != "off" and not re.fullmatch(r"[1-9][0-9]*", value):
+                raise ValueError("Enter off or a positive token threshold.")
         if value and name == "VOICES_GEMINI_THINKING":
             value = value.lower()
             if value not in {"low", "medium", "high"} and not re.fullmatch(r"-1|[0-9]+", value):

@@ -1,7 +1,6 @@
 """Local bounded schedules and metadata-only diagnostics for the task runner."""
 
-import json
-import os
+from pricing import cost_usd
 import sqlite3
 import threading
 import time
@@ -124,16 +123,12 @@ def diagnostics(tasks, days=None):
         )
 
 
-def trace(tasks, task, kind, name="", started=None, outcome="ok", usage=None, route=None):
+def trace(tasks, task, kind, name="", started=None, outcome="ok", usage=None, route=None, flex=False):
     # No prompts, arguments, URLs, file names, model text or exception strings.
     try:
         cost = None
         if usage and route:
-            rates = json.loads(os.getenv("VOICES_PRICES") or "{}").get(route)
-            if rates:
-                cost = (
-                    usage.get("input", 0) * float(rates[0]) + usage.get("output", 0) * float(rates[1])
-                ) / 1e6
+            cost = cost_usd(*route.split("/", 1), usage, flex)
         with tasks.transaction() as db:
             if retention(db):
                 db.execute(

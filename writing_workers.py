@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from context_budget import measure
 from explorers import account, MAX_BUDGET
+from pricing import add_cost
 from project_paths import ProjectPaths
 from providers import message_text, user_message
 from task_runtime import charged
@@ -55,6 +56,7 @@ def prepare(root, workers, checkpoint, data):
 
 def delegate(inputs, data, limits, checkpoint, request, persist):
     provider = data["provider"]
+    flex = provider == "gemini" and data.get("flex", False)
     usage = data.setdefault("usage", {})
     remaining = limits.total - charged(usage) + data.get("run_token_start", 0)
     budget = min(MAX_BUDGET, remaining // len(inputs)) if limits.total else MAX_BUDGET
@@ -64,7 +66,7 @@ def delegate(inputs, data, limits, checkpoint, request, persist):
 
     def check():
         checkpoint()
-        if time.monotonic() - started > 75:
+        if time.monotonic() - started > (905 if flex else 75):
             raise ValueError("Worker time limit reached.")
 
     def worker(source):
@@ -83,6 +85,8 @@ def delegate(inputs, data, limits, checkpoint, request, persist):
             if output < 128:
                 return {"error": "File too large for worker budget."}, None
             kwargs = {"request_timeout": 70}
+            if flex:
+                kwargs.update(flex=True, request_timeout=900)
             if provider == "ollama":
                 kwargs["num_ctx"] = limits.ollama_ctx
             turn = request(
@@ -119,6 +123,8 @@ def delegate(inputs, data, limits, checkpoint, request, persist):
                 continue
             usage["reservation_charge"] -= budget
             account(usage, observed, budget)
+            data["model_turns"] = usage["turns"]
+            add_cost(usage, provider, data["model"], observed, flex)
             if "error" in proposal:
                 results.append(proposal)
                 continue

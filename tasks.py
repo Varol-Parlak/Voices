@@ -23,7 +23,7 @@ from handoffs import NOTES_LIMIT, capture, describe
 from limits import LimitReached, Limits
 from providers import model_limits, request_turn, tool_messages, trim_pinned_results, user_message
 from project_paths import APP_DATA, owned_worktree
-from context_budget import SUMMARY_SYSTEM
+from context_budget import SUMMARY_SYSTEM, selected_request
 from verification import verification_profile
 from skills import discover, fit_result, load, pinned_start
 from task_request import render_system
@@ -173,6 +173,8 @@ class Tasks(TurnControl):
         result["flex"] = data.get("flex", False)
         result["thinking_level"] = data.get("thinking_level")
         result["usage"] = data.get("usage", {})
+        result["cost_usd"] = result["usage"].get("cost_usd")
+        result["cache_hit_ratio"] = result["usage"].get("cache_hit_ratio", 0)
         result["lead_usage"] = data.get("lead_usage", {})
         result["exploration"] = bool(data.get("exploration"))
         result["explorer_model"] = data.get("explorer_model") or ""
@@ -330,8 +332,8 @@ class Tasks(TurnControl):
         rows = db.execute(
             "SELECT id, data FROM tasks WHERE conversation = ? AND status = 'completed' "
             "AND created < ? AND id != ? AND json_extract(data, '$.project') = ? "
-            "AND json_extract(data, '$.provider') = ? ORDER BY created DESC LIMIT 8",
-            (conversation, before, task, config["project"], config["provider"]),
+            "ORDER BY created DESC LIMIT 8",
+            (conversation, before, task, config["project"]),
         ).fetchall()
         provider = config["provider"]
         history = []
@@ -786,26 +788,24 @@ class Tasks(TurnControl):
             available = [spec for spec in available if spec["name"] in workflows.READ_TOOLS]
         if data.get("exploration") and settle(data, self.explorers.list(task)):
             self._persist(task, data)
-        if root and not data.get("headless"):
-            with self.transaction(write=False) as db:
-                row = self._row(db, task)
-                if not data.get("compactions"):
-                    data["history"] = self._history(db, task, row["conversation"], data, before=row["created"])
+        initial = "initial_system_context" not in data
+        data["worktree_commands"] = bool(worktree_auto)
+        if initial and root and not data.get("headless"):
             data["project_note"] = self.project_note(data["project"])
-        if not data.get("headless"):
+        if initial and not data.get("headless"):
             with self.transaction(write=False) as db:
                 chat_id = self._row(db,task)["conversation"]
                 data["memory"], sources = scoped_memory.context(db, data["project"], chat_id)
             data["context_sources"] = sources
             if data.get("project_note"):
                 sources.append({"source":"project note","tokens":round(len(data["project_note"])/3.5)})
-        if root and execution and data.get("use_context"):
+        if initial and root and execution and data.get("use_context"):
             from code_intelligence import excerpts as workspace_excerpts
             data["workspace_context"] = workspace_excerpts(root,data["prompt"],checkpoint)
             if data["workspace_context"]:
                 data.setdefault("context_sources",[]).append({"source":"current checkout",
                               "tokens":round(len(data["workspace_context"])/3.5)})
-        if root and execution is None and data.get("use_context"):
+        if initial and root and execution is None and data.get("use_context"):
             from context import get_relevant_chunks
             data.pop("workspace_context", None)
             try:
@@ -816,6 +816,9 @@ class Tasks(TurnControl):
                                                                    "tokens":round(len(excerpts)/3.5)})
             except Exception:
                 emit("notice", {"message": "Project retrieval is unavailable. File tools can still inspect the project."})
+        if initial:
+            selected_request(data, limits, available)
+            data.pop("history", None)
             self._persist(task, data)
         if data.get("context_sources"):
             emit("context_sources",{"sources":data["context_sources"]})
@@ -832,12 +835,17 @@ class Tasks(TurnControl):
                 from browser_checks import with_image
                 messages = with_image(provider, messages, data.pop("next_image"))
             request = plan_request(data, limits, system, messages, tools)
+            if (provider == "gemini" and not flex and system != SUMMARY_SYSTEM and not request.final_only
+                    and os.getenv("VOICES_GEMINI_EXPLICIT_CACHE", "").isdecimal()):
+                kwargs["cache_state"] = data.setdefault("gemini_cache", {})
+            if request.final_only:
+                messages = [*messages, user_message(provider, request.system[len(system):].strip())]
             if data.get("fixture_eval"):
                 emit("eval_request", {"tools_offered": len(request.tools), "output_limit": request.output,
                                       "final_only": request.final_only})
             try:
                 turn = (self.model_request or request_turn)(
-                    provider, model, request.system, messages, request.tools, callback,
+                    provider, model, system, messages, request.tools, callback,
                     check_cancelled if flex else checkpoint, request.output,
                     **({"flex": True} if flex else {}), **kwargs,
                 )
@@ -849,7 +857,7 @@ class Tasks(TurnControl):
                     data["final_only"] = True
                 outcome = "truncated" if turn.truncated else ("retry" if data.get("output_retries") else "ok")
                 workflows.trace(self,task,"compaction" if system == SUMMARY_SYSTEM else "model",
-                                provider,started,outcome,turn.usage,provider+"/"+model)
+                                provider,started,outcome,turn.usage,provider+"/"+model,flex=flex)
                 return turn
             except Exception:
                 workflows.trace(self,task,"model",provider,started,"interrupted")
@@ -1044,8 +1052,6 @@ class Tasks(TurnControl):
                 command_ran = name in ("run_command","start_process") and action.get("started")
                 if name == "browser_check":
                     checks["Browser"] = "passed" if result.get("passed") else "failed"
-                if (command_ran or result.get("modified")) and data.get("workspace_context"):
-                    data.pop("workspace_context",None)
                 if verification and not action.get("verification") and (command_ran or result.get("modified")):
                     data["verification_needed"] = True
                     data["check_all_paths"] = data.get("check_all_paths") or command_ran

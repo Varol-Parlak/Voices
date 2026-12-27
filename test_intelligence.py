@@ -54,6 +54,6 @@ class IntelligenceTests(unittest.TestCase):
             self.assertEqual(len(scoped_memory.read(db,"a",other)),1)
             context,_ = scoped_memory.context(db,"a",chat)
             self.assertIn("Use tabs",task_system(dict(system="",memory=context)))
-            self.assertIn("Keep desktop",task_system(dict(system="",corrections=["Keep desktop"])))
+            self.assertNotIn("Keep desktop",task_system(dict(system="",corrections=["Keep desktop"])))
             scoped_memory.save(db,"a",chat,"conversation","")
             self.assertEqual(len(scoped_memory.read(db,"a",chat)),1)

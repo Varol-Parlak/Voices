@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from context_budget import (SUMMARY_SYSTEM, clear_old, measure, selected_request,
                             summarized_messages, summary_request, task_system)
 from limits import LimitReached
+from pricing import add_cost
 from providers import message_text, user_message
 
 USAGE_KEYS = ("input", "output", "thoughts", "cached", "total")
@@ -88,7 +89,10 @@ def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
         usage["last_chars"] = size.chars
     data["model_turns"] = data.get("model_turns", 0) + 1
     usage["turns"] = data["model_turns"]
-    emit("usage", {"round": data["round"], "turn": data["model_turns"],
+    flex = data.get("flex", False)
+    add_cost(usage, data["provider"], data.get("model", ""), observed, flex)
+    emit("usage", {"cost_usd": usage["cost_usd"], "cache_hit_ratio": usage["cache_hit_ratio"],
+                   "flex": flex, "round": data["round"], "turn": data["model_turns"],
                    "total": {key: usage[key] for key in USAGE_KEYS}, "reported": usage["reported"],
                    "context": {"used": observed.get("input") or size.tokens, "window": limits.context},
                    "elapsed": round(elapsed, 1)})
@@ -96,10 +100,13 @@ def record_usage(data, turn, size, limits, emit, elapsed, *, calibrate=True):
 
 def fit_context(data, limits, tools, invoke, emit, persist, elapsed):
     messages, size = selected_request(data, limits, tools)
-    if size.exceeds(0.60) and len(data["messages"]) > 1:
+    if not size.exceeds(0.72):
+        data.pop("clearing_active", None)
+    elif not data.get("clearing_active") and len(data["messages"]) > 1:
         previous = data["messages"]
-        clear_old(data, limits, tools, 6)
+        clear_old(data, limits, tools, keep_last=3)
         if data["messages"] is not previous:
+            data["clearing_active"] = True
             persist()
         messages, size = selected_request(data, limits, tools)
     if size.exceeds(0.80) and len(data["messages"]) > 2:
@@ -117,6 +124,8 @@ def fit_context(data, limits, tools, invoke, emit, persist, elapsed):
         else:
             data["messages"] = summarized_messages(data, summary)
             data["history"] = []
+            data["selected_history"] = []
+            data.pop("clearing_active", None)
             data["cleared_upto"] = 0
             data["compactions"] = data.get("compactions", 0) + 1
             for key in ("last_input", "last_chars"):
