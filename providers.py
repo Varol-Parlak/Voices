@@ -399,7 +399,7 @@ def clear_tool_results(provider, messages, upto, keep_last):
         item = messages[index]
         if item.get("role") == model_role:
             current, index_in_round = calls(item), 0
-        elif provider == "ollama" and item.get("role") == "tool":
+        elif provider != "gemini" and item.get("role") == "tool":
             call = current[index_in_round] if index_in_round < len(current) else {}
             name = item.get("tool_name")
             if name not in PINNED:

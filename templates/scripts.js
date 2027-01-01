@@ -65,10 +65,22 @@ let attachmentUrl = null;
 let uploadAbort = null;
 
 
+const persistedUiState = (() => {
+  try {
+    const raw = document.querySelector('meta[name="voices-ui-state"]')?.content;
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+})();
+
 const state = {
   provider: "ollama",
   model: "",
-  flex: sessionStorage.getItem(flexPreference) === "1",
+  flex: typeof persistedUiState.flex === "boolean"
+    ? persistedUiState.flex
+    : sessionStorage.getItem(flexPreference) === "1",
   exploration: false,
   explorerModel: "",
   explorerProvider: "",
@@ -150,6 +162,11 @@ async function api(path, data, method = "POST") {
     throw failure;
   }
   return payload;
+}
+
+function saveUiState(patch) {
+  Object.assign(persistedUiState, patch);
+  api("/api/ui-state", patch, "PUT").catch(() => {});
 }
 
 function formatName(value) {
@@ -1428,8 +1445,12 @@ function getBucketLabel(ts) {
   return "Older";
 }
 
-let historyTab = localStorage.getItem("history-tab");
-const foldersOpen = new Set(JSON.parse(localStorage.getItem("folders-open") || "[]"));
+let historyTab = persistedUiState.history_tab ?? localStorage.getItem("history-tab");
+const foldersOpen = new Set(
+  Array.isArray(persistedUiState.folders_open)
+    ? persistedUiState.folders_open
+    : JSON.parse(localStorage.getItem("folders-open") || "[]")
+);
 let projectGroups = [];
 let archived = false;
 let branchFrom = null;
@@ -1518,6 +1539,7 @@ function renderTasks() {
         if (open) foldersOpen.delete(group.id);
         else foldersOpen.add(group.id);
         localStorage.setItem("folders-open", JSON.stringify([...foldersOpen]));
+        saveUiState({ folders_open: [...foldersOpen] });
         renderTasks();
         if (!open && !group.page) await fetchGroup(group);
       }, "folder-name");
@@ -1639,6 +1661,7 @@ async function refreshTasks(append = false) {
 for (const tab of ["Projects", "Recent"]) byId("tab" + tab).onclick = () => {
   historyTab = tab;
   localStorage.setItem("history-tab", tab);
+  saveUiState({ history_tab: tab });
   searchQuery = historySearch.value = "";
   clearSearch.hidden = true;
   run(refreshTasks);
@@ -1689,8 +1712,37 @@ async function run(fn) {
   }
 }
 
+function readPendingSubmission() {
+  const raw = sessionStorage.getItem(pendingSubmission);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && typeof parsed.id === "string") return parsed;
+  } catch {
+    // Ignore corrupt saved submission.
+  }
+  sessionStorage.removeItem(pendingSubmission);
+  return null;
+}
+
+function syncPendingRetryBanner() {
+  const banner = byId("pendingRetry");
+  if (!banner) return;
+  const pending = readPendingSubmission();
+  if (!pending) {
+    banner.hidden = true;
+    byId("pendingRetryText").textContent = "";
+    return;
+  }
+  const text = typeof pending.prompt === "string" ? pending.prompt.replace(/\s+/g, " ").trim() : "";
+  const preview = text.length > 60 ? `${text.slice(0, 60)}…` : (text || "Unsent request");
+  byId("pendingRetryText").textContent = `Unsent message: ${preview}`;
+  banner.hidden = false;
+}
+
 async function submitTask(payload) {
   sessionStorage.setItem(pendingSubmission, JSON.stringify(payload));
+  syncPendingRetryBanner();
   let task;
   try {
     task = await api("/api/tasks", payload);
@@ -1698,10 +1750,12 @@ async function submitTask(payload) {
     if (failure.status >= 400 && failure.status < 500) {
       sessionStorage.removeItem(pendingSubmission);
     }
+    syncPendingRetryBanner();
     throw failure;
   }
   sessionStorage.setItem("voices-task", task.id);
   sessionStorage.removeItem(pendingSubmission);
+  syncPendingRetryBanner();
   branchFrom = null;
   await openTask(task.id, task);
   await refreshTasks();
@@ -1804,14 +1858,13 @@ async function send() {
         syncSendStopButton();
       }
     } else {
-      const pending = sessionStorage.getItem(pendingSubmission);
-      if (!pending && !state.model) {
+      if (!state.model) {
         toggleMenu("modelPickerBtn", "modelMenu");
         throw new Error("Choose a provider with an available model.");
       }
       if (branchFrom && state.mode !== "edit") throw new Error("Select Edit files to branch from this checkpoint.");
       let image;
-      if (file && !pending) {
+      if (file) {
         if (file.size > 2097152) throw new Error("Select an image under 2 MiB.");
         if (!window.confirm("Include this image in the coding request to " + state.provider + " / " + state.model + "?")) return;
         image = await new Promise((resolve,reject) => {
@@ -1821,7 +1874,9 @@ async function send() {
           reader.readAsDataURL(file);
         });
       }
-      await submitTask(pending ? JSON.parse(pending) : {
+      sessionStorage.removeItem(pendingSubmission);
+      syncPendingRetryBanner();
+      await submitTask({
         id: crypto.randomUUID(),
         conversation,
         branch_from: branchFrom, image,
@@ -1851,6 +1906,7 @@ async function send() {
 function setDesktopCollapsed(collapsed) {
   appLayout.classList.toggle("sidebar-collapsed", collapsed);
   localStorage.setItem("voices-sidebar-collapsed", collapsed ? "1" : "0");
+  saveUiState({ sidebar_collapsed: collapsed });
 }
 
 function closeMobileSidebar() {
@@ -1878,7 +1934,10 @@ byId("openSidebar").addEventListener("click", () => {
 
 byId("sidebarBackdrop").addEventListener("click", closeMobileSidebar);
 
-if (localStorage.getItem("voices-sidebar-collapsed") === "1") {
+const initialCollapsed = typeof persistedUiState.sidebar_collapsed === "boolean"
+  ? persistedUiState.sidebar_collapsed
+  : localStorage.getItem("voices-sidebar-collapsed") === "1";
+if (initialCollapsed) {
   appLayout.classList.add("sidebar-collapsed");
 }
 
@@ -2311,7 +2370,27 @@ byId("refreshOptions").addEventListener("click", () => run(loadOptions));
 byId("flexToggle").addEventListener("click", () => {
   state.flex = !state.flex;
   sessionStorage.setItem(flexPreference, state.flex ? "1" : "0");
+  saveUiState({ flex: state.flex });
   syncToolbarLabels();
+});
+
+byId("retryPending").addEventListener("click", () => run(async () => {
+  const pending = readPendingSubmission();
+  if (!pending || busy) return;
+  busy = true;
+  syncSendStopButton();
+  try {
+    await submitTask(pending);
+  } finally {
+    busy = false;
+    syncSendStopButton();
+  }
+}));
+
+byId("discardPending").addEventListener("click", () => {
+  sessionStorage.removeItem(pendingSubmission);
+  syncPendingRetryBanner();
+  errorEl.textContent = "";
 });
 
 historySearch.addEventListener("input", () => {
@@ -2692,11 +2771,7 @@ syncSendStopButton();
 if (window.matchMedia("(pointer: fine)").matches) msgInput.focus();
 run(async () => {
   await loadOptions();
-  const pending = sessionStorage.getItem(pendingSubmission);
-  if (pending) {
-    await submitTask(JSON.parse(pending));
-    return;
-  }
+  syncPendingRetryBanner();
   const saved = sessionStorage.getItem("voices-task");
   if (saved) await openTask(saved);
 });

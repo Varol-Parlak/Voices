@@ -14,7 +14,7 @@ from project_paths import ENV_TEMPLATES, ProjectPaths
 from project_registry import configured_folders
 
 INDEX_CACHE_FILE = CHROMA_DIR.parent / "project_index_v3.json"
-CHUNK_FORMAT_VERSION = 2
+CHUNK_FORMAT_VERSION = 3
 CHUNK_SIZE = 20
 TOP_K_CHUNKS = 4
 MAX_EXCERPT_CHARS = 3000
@@ -105,27 +105,31 @@ def chunk_non_python_file(filepath: Path):
 
 def index_single_file(filepath: Path, folder: str, goal_id: str):
     try:
+        from scoped_memory import SECRET
+
         root = Path(folder).resolve()
         relative = filepath.relative_to(root)
         col = _get_project_col()
         str_path = str(filepath.resolve())
         if not filepath.exists() or not filepath.is_file():
-            return
-            
+            return None
+
         # Avoid massive files (>5MB)
         if filepath.stat().st_size > 5 * 1024 * 1024:
-            return
-            
+            return None
+
         if filepath.suffix.lower() == ".py":
             chunks = chunk_python_file(filepath)
         else:
             chunks = chunk_non_python_file(filepath)
-            
+
         docs = []
         metadatas = []
         ids = []
-        
+
         for idx, (chunk_text, start_line, end_line) in enumerate(chunks):
+            if SECRET.search(chunk_text):
+                continue
             label = f"# [{relative.as_posix()} lines {start_line}-{end_line}]"
             docs.append(f"{label}\n{chunk_text}")
             meta = {"file": str_path, "folder": str(root)}
@@ -133,7 +137,7 @@ def index_single_file(filepath: Path, folder: str, goal_id: str):
                 meta["goal"] = goal_id
             metadatas.append(meta)
             ids.append(f"{root}:{str_path}:{idx}")
-            
+
         where = {"$and": [{"file": str_path}, {"folder": str(root)}]}
         previous = set(col.get(where=where, include=[])["ids"])
         if docs:
@@ -141,11 +145,11 @@ def index_single_file(filepath: Path, folder: str, goal_id: str):
         stale = previous.difference(ids)
         if stale:
             col.delete(ids=list(stale))
-            
-        return True
+
+        return len(docs)
     except Exception as exc:
         print(f"[Watcher] Could not index {filepath.name} ({type(exc).__name__}). Will retry.")
-        return False
+        return None
 
 
 def indexed_name(path):
@@ -170,6 +174,12 @@ def sync_all_goals(folders=None, *, stop_requested=None):
     current = {}
     found = set()
     col = _get_project_col()
+    existing = col.get(include=["metadatas"])
+    indexed_files = {
+        (metadata.get("folder"), metadata.get("file"))
+        for metadata in (existing.get("metadatas") or [])
+        if isinstance(metadata, dict)
+    }
     for folder, goal in folders.items():
         root = Path(folder)
         for file in ProjectPaths(root).walk(root):
@@ -182,10 +192,23 @@ def sync_all_goals(folders=None, *, stop_requested=None):
             except FileNotFoundError:
                 continue
             key = json.dumps([folder, str(file)])
-            revision = [stat.st_mtime_ns, stat.st_size, goal, CHUNK_FORMAT_VERSION]
+            base_revision = [stat.st_mtime_ns, stat.st_size, goal, CHUNK_FORMAT_VERSION]
             found.add((folder, str(file)))
-            if cache.get(key) == revision or index_single_file(file, folder, goal):
-                current[key] = revision
+            cached = cache.get(key)
+            cache_valid = (
+                isinstance(cached, list)
+                and len(cached) == 5
+                and cached[:4] == base_revision
+                and type(cached[4]) is int
+                and cached[4] >= 0
+                and (cached[4] == 0 or (folder, str(file)) in indexed_files)
+            )
+            if cache_valid:
+                current[key] = cached
+            else:
+                doc_count = index_single_file(file, folder, goal)
+                if doc_count is not None:
+                    current[key] = [*base_revision, doc_count]
 
     # Only remove stale entries after a complete scan.
     if stop_requested is not None and stop_requested.is_set():

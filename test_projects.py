@@ -10,7 +10,10 @@ from unittest.mock import MagicMock, patch
 
 from watchdog.events import FileModifiedEvent
 
-from context import ProjectFileHandler, chunk_non_python_file, chunk_python_file, get_relevant_chunks
+from context import (
+    ProjectFileHandler, chunk_non_python_file, chunk_python_file, get_relevant_chunks,
+    index_single_file, sync_all_goals,
+)
 from project_paths import APP_DATA
 from server import create_app
 from test_support import web_client
@@ -199,3 +202,58 @@ class ProjectTests(unittest.TestCase):
                 registry.write_bytes(malformed)
                 self.assertEqual(register(first).status_code, 400)
                 self.assertEqual(registry.read_bytes(), malformed)
+
+    def test_sync_self_heals_empty_chroma_and_filters_secrets_before_upsert(self):
+        class FakeCollection:
+            def __init__(self):
+                self.rows = {}
+                self.upserts = []
+
+            def get(self, where=None, include=()):
+                filters = dict(next(iter(item.items())) for item in (where or {}).get("$and", []))
+                ids, metas, docs = [], [], []
+                for identifier, (doc, meta) in self.rows.items():
+                    if all(meta.get(key) == value for key, value in filters.items()):
+                        ids.append(identifier)
+                        metas.append(meta)
+                        docs.append(doc)
+                return {"ids": ids, "metadatas": metas, "documents": docs}
+
+            def upsert(self, documents, metadatas, ids):
+                self.upserts.append((documents, metadatas, ids))
+                for identifier, doc, meta in zip(ids, documents, metadatas, strict=True):
+                    self.rows[identifier] = (doc, meta)
+
+            def delete(self, ids):
+                for identifier in ids:
+                    self.rows.pop(identifier, None)
+
+        ok = self.write("ok.py", "def greet():\n    return 'hello'\n")
+        secret = self.write("secret.py", 'API_KEY = "dummy-value"\n')
+        col = FakeCollection()
+        cache_dir = self.enterContext(tempfile.TemporaryDirectory())
+        cache_file = Path(cache_dir) / "project_index_v3.json"
+        folders = {str(self.root): "demo"}
+
+        with patch("context._get_project_col", return_value=col), \
+             patch("context.INDEX_CACHE_FILE", cache_file):
+            self.assertTrue(sync_all_goals(folders))
+            self.assertEqual(len(col.rows), 1)
+            self.assertIn("greet", next(iter(col.rows.values()))[0])
+            self.assertFalse(any("dummy-value" in doc for doc, _ in col.rows.values()))
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(cached[json.dumps([str(self.root), str(ok)])][4], 1)
+            self.assertEqual(cached[json.dumps([str(self.root), str(secret)])][4], 0)
+
+            col.upserts.clear()
+            self.assertTrue(sync_all_goals(folders))
+            self.assertEqual(col.upserts, [])
+
+            col.rows.clear()
+            self.assertTrue(sync_all_goals(folders))
+            self.assertEqual(len(col.upserts), 1)
+            self.assertEqual(len(col.rows), 1)
+
+            self.write("ok.py", 'SECRET = "dummy-replaced"\n')
+            self.assertEqual(index_single_file(ok, str(self.root), "demo"), 0)
+            self.assertEqual(col.rows, {})

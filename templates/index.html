@@ -7,6 +7,7 @@
   <link rel="icon" href="voices_logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
   <meta name="voices-token" content="{{ launch_token }}">
+  <meta name="voices-ui-state" content="{{ ui_state }}">
   <script src="scripts.js" defer></script>
 </head>
 <body>
@@ -117,6 +118,14 @@
         </div>
 
         <p id="error" class="error-banner" role="alert"></p>
+
+        <div id="pendingRetry" class="composer-status-bar" hidden>
+          <span class="status-pill" id="pendingRetryText"></span>
+          <div class="status-actions">
+            <button type="button" id="retryPending" class="action-pill-btn">Retry send</button>
+            <button type="button" id="discardPending" class="action-pill-btn">Discard</button>
+          </div>
+        </div>
 
         <div id="steering" hidden>
           <button type="button" id="steer" class="action-pill-btn">Steer now</button>

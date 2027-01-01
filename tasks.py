@@ -86,6 +86,9 @@ class Tasks(TurnControl):
                     question TEXT NOT NULL, usage TEXT NOT NULL, result TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS task_explorers_parent ON task_explorers(parent);
+                CREATE TABLE IF NOT EXISTS ui_state (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
             """)
             db.executescript(SCHEMA + CONTROL_SCHEMA + PROCESS_SCHEMA + scoped_memory.SCHEMA + workflows.SCHEMA)
             workflows.migrate(db)
@@ -337,6 +340,43 @@ class Tasks(TurnControl):
         with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO project_notes VALUES (?, ?)", (project, note))
 
+    def ui_state(self):
+        allowed = {"sidebar_collapsed", "flex", "history_tab", "folders_open"}
+        result = {}
+        with self.transaction(write=False) as db:
+            for row in db.execute("SELECT key, value FROM ui_state"):
+                if row["key"] not in allowed:
+                    continue
+                try:
+                    result[row["key"]] = json.loads(row["value"])
+                except (TypeError, ValueError):
+                    continue
+        return result
+
+    def update_ui_state(self, changes):
+        allowed = {"sidebar_collapsed", "flex", "history_tab", "folders_open"}
+        if not isinstance(changes, dict) or not changes or set(changes) - allowed:
+            raise ValueError("Unsupported UI preference.")
+        normalized = {}
+        for key, value in changes.items():
+            if key in ("sidebar_collapsed", "flex"):
+                if type(value) is not bool:
+                    raise ValueError(f"{key} must be a boolean.")
+                normalized[key] = value
+            elif key == "history_tab":
+                if value not in ("Projects", "Recent", None):
+                    raise ValueError("history_tab must be Projects, Recent, or null.")
+                normalized[key] = value
+            elif key == "folders_open":
+                if (not isinstance(value, list) or len(value) > 200
+                        or not all(isinstance(item, str) and 0 < len(item) <= 128 for item in value)):
+                    raise ValueError("folders_open must be a list of folder IDs.")
+                normalized[key] = list(dict.fromkeys(value))
+        with self.transaction() as db:
+            for key, value in normalized.items():
+                db.execute("INSERT OR REPLACE INTO ui_state VALUES (?, ?)", (key, json.dumps(value)))
+        return self.ui_state()
+
     def _history(self, db, task, conversation, config, *, before):
         rows = db.execute(
             "SELECT id, data FROM tasks WHERE conversation = ? AND status = 'completed' "
@@ -364,7 +404,10 @@ class Tasks(TurnControl):
             if old:
                 summary = self._summary(old, db)
                 saved = json.loads(old["data"])
-                keys = ("project", "provider", "model", "mode", "prompt", "voice", "use_context", "thinking_level")
+                keys = (
+                    "project", "provider", "model", "mode", "prompt", "voice",
+                    "use_context", "thinking_level", "branch_from", "next_image",
+                )
                 if (summary["conversation"] != conversation or summary["flex"] != config.get("flex", False)
                         or summary["exploration"] != bool(config.get("exploration"))
                         or summary["explorer_model"] != (config.get("explorer_model") or "")

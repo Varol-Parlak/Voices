@@ -8,7 +8,7 @@ import httpx
 
 from external_models import ProviderError, check_endpoint, ROUTES, capabilities
 from integrations import run, target
-from providers import request_turn, tool_messages
+from providers import clear_tool_results, request_turn, tool_messages
 from task_tools import schemas
 
 
@@ -184,3 +184,31 @@ class Routes(unittest.TestCase):
                 data = run(Path(tmp), "p", "web_search", args, approved, lambda: None, 400)
                 self.assertIn("News", data["untrusted_external_data"])
                 self.assertNotIn("fake", str(data))
+
+    def test_clear_tool_results_preserves_call_ids_and_pinned_skills(self):
+        for p in ROUTES:
+            with self.subTest(provider=p):
+                messages = [
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "c1", "function": {"name": "read_file", "arguments": {"path": "a.py"}}},
+                        {"id": "c2", "function": {"name": "use_skill", "arguments": {"name": "demo"}}},
+                    ]},
+                    {"role": "tool", "tool_name": "read_file", "tool_call_id": "c1",
+                     "content": json.dumps({"text": "old body"})},
+                    {"role": "tool", "tool_name": "use_skill", "tool_call_id": "c2",
+                     "content": json.dumps({"skill": "demo", "text": "keep skill"})},
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "c3", "function": {"name": "grep", "arguments": {"pattern": "foo"}}},
+                    ]},
+                    {"role": "tool", "tool_name": "grep", "tool_call_id": "c3",
+                     "content": json.dumps({"files": ["a.py"]})},
+                ]
+                cleared, upto = clear_tool_results(p, messages, 0, keep_last=1)
+                self.assertEqual(upto, 3)
+                self.assertTrue(json.loads(cleared[1]["content"])["cleared"])
+                self.assertEqual(cleared[1]["tool_call_id"], "c1")
+                self.assertEqual(cleared[1]["tool_name"], "read_file")
+                self.assertEqual(json.loads(cleared[2]["content"]), {"skill": "demo", "text": "keep skill"})
+                self.assertEqual(cleared[2]["tool_call_id"], "c2")
+                self.assertEqual(json.loads(cleared[4]["content"]), {"files": ["a.py"]})
+                self.assertEqual(cleared[4]["tool_call_id"], "c3")

@@ -138,7 +138,16 @@ def create_app(database=None, *, permissions=None, env_path=None):
     @app.get("/")
     @app.get("/index.html")
     def home():
-        return render_template("index.html", launch_token=launch_token, settings_sections=SETTINGS_SECTIONS)
+        return render_template(
+            "index.html",
+            launch_token=launch_token,
+            settings_sections=SETTINGS_SECTIONS,
+            ui_state=json.dumps(tasks.ui_state(), separators=(",", ":")),
+        )
+
+    @app.put("/api/ui-state")
+    def update_ui_state():
+        return jsonify(tasks.update_ui_state(request.get_json()))
 
     @app.get("/api/settings")
     def read_app_settings():

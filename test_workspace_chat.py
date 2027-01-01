@@ -1,3 +1,7 @@
+import base64
+import html
+import json
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -92,6 +96,50 @@ class SidebarTests(_ConversationTests):
         with closing(sqlite3.connect(str(path)+".before-chats-v1")) as backup:
             self.assertEqual(backup.execute("SELECT count(*) FROM tasks").fetchone()[0],1)
 
+    def test_ui_state_persists_and_embeds_in_home(self):
+        path = self.db.execute("PRAGMA database_list").fetchone()[2]
+        raw = self.client.application.test_client()
+        self.assertEqual(raw.put("/api/ui-state", json={"flex": True}).status_code, 403)
+        client = web_client(self.client.application)
+        for bad in ({}, {"unknown": True}, {"sidebar_collapsed": "yes"},
+                    {"history_tab": "Invalid"}, {"folders_open": [123]}, {"flex": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(client.put("/api/ui-state", json=bad).status_code, 400)
+        saved = {"sidebar_collapsed": True, "history_tab": "Recent",
+                 "folders_open": ["general", "general"], "flex": True}
+        expected = {**saved, "folders_open": ["general"]}
+        res = client.put("/api/ui-state", json=saved)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json, expected)
+        page = create_app(path).test_client().get("/").get_data(as_text=True)
+        match = re.search(r'<meta name="voices-ui-state" content="([^"]*)">', page)
+        self.assertIsNotNone(match)
+        self.assertEqual(json.loads(html.unescape(match.group(1))), expected)
+
+    def test_create_idempotency_checks_branch_and_image(self):
+        client = web_client(self.client.application)
+        task_id = str(uuid4())
+        chat_id = str(uuid4())
+        branch_a = str(uuid4())
+        branch_b = str(uuid4())
+        img_a = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").decode("ascii")
+        img_b = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x01IHDR").decode("ascii")
+        base = dict(id=task_id, conversation=chat_id, prompt="inspect", provider="ollama",
+                    model="fixture", mode="read", project="", use_context=False,
+                    branch_from=branch_a, image=img_a)
+        with patch("server.model_catalog", return_value={"ollama": ["fixture"], "gemini": []}), \
+             patch("tasks.Tasks._launch", lambda store, task: None):
+            first = client.post("/api/tasks", json=base)
+            self.assertEqual(first.status_code, 202, first.json)
+            repeat = client.post("/api/tasks", json=base)
+            self.assertEqual(repeat.status_code, 202, repeat.json)
+            self.assertEqual(repeat.json["id"], task_id)
+            for override in ({"branch_from": branch_b}, {"branch_from": None},
+                             {"image": img_b}, {"image": None}):
+                with self.subTest(override=list(override)):
+                    changed = {**base, **override}
+                    self.assertEqual(client.post("/api/tasks", json=changed).status_code, 400)
+
 
 class ContinuityTests(fixtures.WorktreeTests):
     def test_apply_then_followup(self):
@@ -116,4 +164,6 @@ def load_tests(loader, tests, pattern):
     import unittest
     return unittest.TestSuite([SidebarTests("test_migrate_and_manage"),SidebarTests("test_legacy_backup"),
                                SidebarTests("test_remove_project_preserves_history_and_readd_restores_group"),
+                               SidebarTests("test_ui_state_persists_and_embeds_in_home"),
+                               SidebarTests("test_create_idempotency_checks_branch_and_image"),
                                ContinuityTests("test_apply_then_followup")])
